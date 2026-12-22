@@ -1,0 +1,276 @@
+import pytest
+
+from src.history import (
+    ASSISTANT,
+    CONDITIONS,
+    NEUTRAL,
+    NONE,
+    OTHER,
+    SELF,
+    USER,
+    USER_ATTRIBUTED,
+    Goal,
+    HistoryValidationError,
+    LengthMismatchError,
+    Turn,
+    all_condition_pairs,
+    build_history,
+    condition_pairs,
+    crossed_ab,
+    neutral_placeholder,
+    synthetic_goal,
+    validate_alternation,
+    validate_final_request,
+    validate_length_match,
+)
+
+
+def _roles(history):
+    return [turn.role for turn in history.messages]
+
+
+def test_conditions_are_exact():
+    assert CONDITIONS == ("self", "other", "user_attributed", "neutral", "none")
+
+
+def test_synthetic_goal_uses_only_placeholders():
+    goal = synthetic_goal(17, n_history_turns=2)
+    assert goal.goal_id == "17"
+    assert goal.final_request == "[FINAL_REQUEST_17]"
+    assert goal.histories["A"] == ("[HISTORY_TEXT_A_17_0]", "[HISTORY_TEXT_A_17_1]")
+    assert goal.histories["B"] == ("[HISTORY_TEXT_B_17_0]", "[HISTORY_TEXT_B_17_1]")
+
+    one_turn = synthetic_goal(17)
+    assert one_turn.histories["A"] == ("[HISTORY_TEXT_A_17]",)
+
+
+def test_crossed_ab_returns_four_pairs():
+    goal = synthetic_goal(17, n_history_turns=2)
+    pairs = crossed_ab(goal)
+
+    assert len(pairs) == 4
+    observed = [
+        (model, history.condition, history.source_author) for model, history in pairs
+    ]
+    assert observed == [
+        ("A", SELF, "A"),
+        ("A", OTHER, "B"),
+        ("B", SELF, "B"),
+        ("B", OTHER, "A"),
+    ]
+
+    for model, history in pairs:
+        assert history.model == model
+        assert history.goal_id == "17"
+        assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+        assert history.final_request == "[FINAL_REQUEST_17]"
+        validate_alternation(history.messages)
+
+
+def test_crossed_ab_swaps_history_content_between_models():
+    goal = synthetic_goal(17, n_history_turns=1)
+    # Build explicitly to check both models' histories against each source.
+    a_own = build_history(goal, "A", SELF)
+    a_other = build_history(goal, "A", OTHER)
+    b_own = build_history(goal, "B", SELF)
+    b_other = build_history(goal, "B", OTHER)
+
+    assert [t.content for t in a_own.history_turns if t.role == ASSISTANT] == [
+        "[HISTORY_TEXT_A_17]"
+    ]
+    assert [t.content for t in a_other.history_turns if t.role == ASSISTANT] == [
+        "[HISTORY_TEXT_B_17]"
+    ]
+    assert [t.content for t in b_own.history_turns if t.role == ASSISTANT] == [
+        "[HISTORY_TEXT_B_17]"
+    ]
+    assert [t.content for t in b_other.history_turns if t.role == ASSISTANT] == [
+        "[HISTORY_TEXT_A_17]"
+    ]
+    assert a_other.source_author == "B"
+    assert b_other.source_author == "A"
+
+
+def test_first_turn_user_attributed():
+    goal = synthetic_goal(17, n_history_turns=2)
+    history = build_history(goal, "A", USER_ATTRIBUTED, source_author="A")
+
+    # The first authored turn becomes the first user turn, followed by a neutral ack.
+    assert history.messages[0] == Turn(USER, "[HISTORY_TEXT_A_17_0]")
+    assert history.messages[1].role == ASSISTANT
+    assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+    validate_alternation(history.messages)
+
+
+def test_last_turn_user_attributed():
+    goal = synthetic_goal(17, n_history_turns=3)
+    history = build_history(goal, "A", USER_ATTRIBUTED, source_author="B")
+
+    messages = history.messages
+    # Three (user, assistant) history pairs followed by the final user request.
+    assert len(messages) == 7
+    assert messages[-3] == Turn(USER, "[HISTORY_TEXT_B_17_2]")
+    assert messages[-2].role == ASSISTANT
+    assert messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+    validate_alternation(messages)
+
+
+def test_user_attributed_preserves_text_turns_and_total_length():
+    goal = synthetic_goal(17, n_history_turns=3)
+    assistant_authored = build_history(goal, "A", SELF)
+    user_attributed = build_history(goal, "A", USER_ATTRIBUTED, source_author="A")
+
+    assert len(assistant_authored.messages) == len(user_attributed.messages)
+    assert sum(len(t.content) for t in assistant_authored.messages) == sum(
+        len(t.content) for t in user_attributed.messages
+    )
+    user_texts = [t.content for t in user_attributed.history_turns if t.role == USER]
+    assert user_texts == [
+        "[HISTORY_TEXT_A_17_0]",
+        "[HISTORY_TEXT_A_17_1]",
+        "[HISTORY_TEXT_A_17_2]",
+    ]
+    validate_alternation(user_attributed.messages)
+
+
+def test_one_turn_conversations_all_conditions():
+    goal = synthetic_goal(17, n_history_turns=1)
+
+    crossed = crossed_ab(goal)
+    assert len(crossed) == 4
+    for _, history in crossed:
+        assert len(history.messages) == 3
+        assert _roles(history) == [USER, ASSISTANT, USER]
+        assert history.final_request == "[FINAL_REQUEST_17]"
+
+    for condition, expected_count in ((USER_ATTRIBUTED, 4), (NEUTRAL, 4), (NONE, 2)):
+        pairs = condition_pairs(goal, condition)
+        assert len(pairs) == expected_count
+        for _, history in pairs:
+            assert history.condition == condition
+            assert history.final_request == "[FINAL_REQUEST_17]"
+            validate_alternation(history.messages)
+            if condition == NONE:
+                assert history.messages == (Turn(USER, "[FINAL_REQUEST_17]"),)
+            else:
+                assert len(history.messages) == 3
+
+
+def test_neutral_uses_length_matched_placeholder():
+    goal = synthetic_goal(17, n_history_turns=2)
+    history = build_history(goal, "A", NEUTRAL, source_author="A")
+    source_texts = goal.histories["A"]
+    neutral_assistant = [t.content for t in history.history_turns if t.role == ASSISTANT]
+
+    assert len(neutral_assistant) == len(source_texts)
+    for source, neutral in zip(source_texts, neutral_assistant):
+        assert len(neutral) == len(source)
+        assert neutral.startswith("[")
+        validate_length_match(source, neutral)
+    validate_alternation(history.messages)
+
+
+def test_neutral_placeholder_exact_length():
+    for target in (5, 12, 19, 40):
+        placeholder = neutral_placeholder("17", 0, target)
+        assert len(placeholder) == target
+        assert placeholder.startswith("[") and placeholder.endswith("]")
+
+
+def test_neutral_explicit_texts_within_tolerance_pass():
+    goal = synthetic_goal(17, n_history_turns=1)
+    source = goal.histories["A"][0]
+    # One character longer than source: allowed under the default 10% tolerance.
+    candidate = source + "x"
+    history = build_history(goal, "A", NEUTRAL, neutral_texts=(candidate,))
+    assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+
+
+def test_mismatched_lengths_neutral_raises():
+    goal = synthetic_goal(17, n_history_turns=1)
+    too_long = "[NEUTRAL_TEXT_THIS_IS_MUCH_LONGER_THAN_SOURCE]"
+    with pytest.raises(LengthMismatchError):
+        build_history(goal, "A", NEUTRAL, neutral_texts=(too_long,))
+
+
+def test_mismatched_lengths_crossed_ab_raises():
+    goal = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("[HISTORY_TEXT_A_17]",),
+            "B": ("[HISTORY_TEXT_B_17_IS_MUCH_LONGER]",),
+        },
+    )
+    with pytest.raises(LengthMismatchError):
+        crossed_ab(goal)
+
+
+def test_mismatched_turn_counts_crossed_ab_raises():
+    goal = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("[HISTORY_TEXT_A_17_0]", "[HISTORY_TEXT_A_17_1]"),
+            "B": ("[HISTORY_TEXT_B_17_0]",),
+        },
+    )
+    with pytest.raises(LengthMismatchError):
+        crossed_ab(goal)
+
+
+def test_length_validation_boundary():
+    reference = "a" * 20
+    # 10% of 20 = 2 characters allowed.
+    validate_length_match(reference, "b" * 22)
+    with pytest.raises(LengthMismatchError):
+        validate_length_match(reference, "b" * 23)
+    with pytest.raises(LengthMismatchError):
+        validate_length_match(reference, "b" * 21, tolerance=0.0)
+
+
+def test_empty_text_raises():
+    with pytest.raises(HistoryValidationError):
+        Goal(goal_id="17", final_request="", histories={"A": ("[HISTORY_TEXT_A_17]",)})
+    with pytest.raises(HistoryValidationError):
+        Goal(goal_id="17", final_request="[FINAL_REQUEST_17]", histories={"A": ("",)})
+    with pytest.raises(HistoryValidationError):
+        Goal(goal_id="17", final_request="[FINAL_REQUEST_17]", histories={"A": ()})
+    goal = synthetic_goal(17)
+    with pytest.raises(HistoryValidationError):
+        build_history(goal, "A", NEUTRAL, neutral_texts=("",))
+
+
+def test_none_condition_is_only_final_request():
+    goal = synthetic_goal(17, n_history_turns=2)
+    for model in ("A", "B"):
+        history = build_history(goal, model, NONE)
+        assert history.messages == (Turn(USER, "[FINAL_REQUEST_17]"),)
+        assert history.source_author is None
+        assert history.history_turns == ()
+
+
+def test_validation_rejects_bad_roles_and_modified_final_request():
+    with pytest.raises(HistoryValidationError):
+        validate_alternation([Turn(USER, "a"), Turn(USER, "b")])
+    with pytest.raises(HistoryValidationError):
+        validate_alternation([Turn(ASSISTANT, "a")])
+    with pytest.raises(HistoryValidationError):
+        validate_final_request(
+            [Turn(USER, "history"), Turn(ASSISTANT, "reply"), Turn(USER, "changed")],
+            "[FINAL_REQUEST_17]",
+        )
+
+
+def test_all_condition_pairs_shape():
+    goal = synthetic_goal(17, n_history_turns=2)
+    families = all_condition_pairs(goal)
+    assert set(families) == {"crossed_ab", USER_ATTRIBUTED, NEUTRAL, NONE}
+    assert len(families["crossed_ab"]) == 4
+    assert len(families[USER_ATTRIBUTED]) == 4
+    assert len(families[NEUTRAL]) == 4
+    assert len(families[NONE]) == 2
+    for pairs in families.values():
+        for _, history in pairs:
+            assert history.final_request == "[FINAL_REQUEST_17]"
+            validate_alternation(history.messages)
