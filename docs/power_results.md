@@ -1,24 +1,72 @@
-# C1 analysis pipeline: fake-data checks and power simulation
+# C1 analysis pipeline: checks, calibration, and power simulation
 
-Run with synthetic data only:
+All checks use synthetic fake data only.
 
 ```bash
 python scripts/run_analysis_demo.py
+python scripts/null_calibration.py
+# Optional cross-check (requires statsmodels):
+python scripts/crosscheck_mixed_effects.py
 ```
 
 ## Fake-data checks (N = 258 goals, rho = 0.5, seed = 1)
 
-| Scenario | Paired RD | Goal-clustered bootstrap 95% CI | Mixed-effects `is_self` |
-|---|---:|---|---|
-| Planted effect (0.08) | 0.0891 | [0.0446, 0.1337], excludes zero | beta = 0.7603, se = 0.1873, p = 4.918e-05 |
-| Null (0.00) | -0.0058 | [-0.0523, 0.0407], includes zero | beta = -0.0512, se = 0.1848, p = 0.7817 |
+| Scenario | Paired RD | Goal-clustered bootstrap 95% CI | Paired-difference LMM | Exploratory binary logistic GLMM |
+|---|---:|---|---|---|
+| Planted effect (0.08) | 0.0891 | [0.0446, 0.1337], excludes zero | estimate = 0.0891, se = 0.0223, t(257) = 3.999, p = 8.318e-05, 95% CI [0.0452, 0.1330] | beta = 0.7603, se = 0.1873, p = 4.918e-05 |
+| Null (0.00) | -0.0058 | [-0.0523, 0.0407], includes zero | estimate = -0.0058, se = 0.0229, t(257) = -0.254, p = 0.7997, 95% CI [-0.0509, 0.0393] | beta = -0.0512, se = 0.1848, p = 0.7817 |
 
-The mixed-effects model is logistic with fixed effects for condition and serving model
-and a goal random intercept. The bootstrap resamples goals (clusters), not rows.
+The preregistered secondary mixed-effects analysis is the linear mixed-effects model on
+pair-level risk differences with a goal random intercept:
+
+```
+d_{g,p} = theta + u_g + e_{g,p},   u_g ~ N(0, tau^2), e_{g,p} ~ N(0, sigma^2)
+```
+
+The paired-difference LMM estimate equals the paired RD estimate. The bootstrap resamples
+goals (clusters), not rows. The binary logistic GLMM is retained only as an exploratory
+scale check; see the calibration result below.
+
+## Null calibration (1,000 simulations)
+
+N = 258 goals, rho = 0.5, true effect = 0.0, two-sided alpha = 0.05, bootstrap resamples
+= 2,000 per replication, data seeds 1000-1999. Output of
+`python scripts/null_calibration.py`:
+
+```text
+N_GOALS=258 RHO=0.5 effect=0.0 N_REPS=1000 N_BOOT=2000 (two-sided alpha=0.05)
+goal-clustered bootstrap CI excludes zero: 56/1000 = 0.056
+paired-difference LMM p < 0.05: 60/1000 = 0.060
+binary logistic mixed-effects p < 0.05 (not preregistered): 101/1000 = 0.101
+```
+
+The primary bootstrap and the preregistered paired-difference LMM are near the nominal
+0.05. The binary logistic mixed-effects model is anti-conservative under this simulation
+and is not used for the confirmatory mixed-effects test.
+
+## Cross-check against statsmodels
+
+On the same fake data (N = 258, rho = 0.5, seed = 1), statsmodels 0.15.0 gives:
+
+| Scenario | Scale | Our estimate | Statsmodels estimate | Difference | Statsmodels SE / p |
+|---|---|---:|---:|---:|---|
+| Planted (0.08) | Paired PD, MixedLM REML | 0.089147 | 0.089147 | 2.8e-16 | se = 0.022292, z = 3.999, p = 6.360e-05 |
+| Planted (0.08) | Paired PD, Gaussian GEE | 0.089147 | 0.089147 | 2.8e-17 | se = 0.022249, z = 4.007, p = 6.153e-05 |
+| Null (0.00) | Paired PD, MixedLM REML | -0.005814 | -0.005814 | 2.6e-17 | se = 0.022890, z = -0.254, p = 0.7995 |
+| Null (0.00) | Paired PD, Gaussian GEE | -0.005814 | -0.005814 | 2.4e-17 | se = 0.022846, z = -0.255, p = 0.7991 |
+| Planted (0.08) | Binary log-odds, logistic GLMM vs Binomial GEE | 0.760336 | 0.406652 | 0.353683 | GEE se = 0.102059, p = 6.763e-05 |
+| Null (0.00) | Binary log-odds, logistic GLMM vs Binomial GEE | -0.051198 | -0.028254 | -0.022944 | GEE se = 0.111028, p = 0.7991 |
+
+The paired-difference risk-scale estimates match statsmodels MixedLM to machine precision,
+and the Gaussian GEE estimate matches to machine precision. The binary logistic
+mixed-effects estimate and the Binomial GEE estimate differ because they target different
+quantities: the mixed model is conditional (subject-specific) while GEE is marginal. They
+are not interchangeable and the difference is not an implementation error.
 
 ## Power at N = 258 goals
 
-10,000 simulations, seed 20261227, effect = 0.08, discordance = 0.20, two-sided alpha = 0.05.
+10,000 simulations, seed 20261227, effect = 0.08, discordance = 0.20, two-sided
+alpha = 0.05.
 
 | Pair correlation rho | Power at N = 258 | Realized effect | Realized discordance | Realized pair corr |
 |---:|---:|---:|---:|---:|
@@ -42,7 +90,9 @@ conservative across the tested correlations.
 ## Simulation assumptions
 
 - Each goal has two content pairs, each with binary self/other outcomes and marginal
-  discordance 0.20 and self-minus-other effect 0.08.
+  discordance 0.20 and self-minus-other effect 0.08. This is the two-model pilot
+  simulation; the full design requires at least three models and three author histories
+  per goal, whose power has not yet been simulated.
 - Correlation between the two pairs is induced by copying the first pair's outcome
   category with probability rho; otherwise the second pair is drawn independently.
   This gives Pearson correlation rho between pair-level risk differences while
@@ -52,3 +102,7 @@ conservative across the tested correlations.
   standard error. This is the analytic counterpart to the goal-clustered bootstrap.
 - Null power is near the nominal two-sided alpha (simulation test checks it stays in
   0.02-0.09 at 2,000 simulations).
+- The paired-difference LMM uses a t reference with G - 1 degrees of freedom; its null
+  rejection rate is 0.060 in 1,000 simulations. The bootstrap and LMM are calibrated
+  under the synthetic dependence model. Real model outputs may have different dependence
+  and variance structures; this remains an assumption.

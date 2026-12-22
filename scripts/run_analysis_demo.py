@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 from src.analysis import (  # noqa: E402
     find_n_goals,
     fit_mixed_effects,
+    fit_paired_difference_lmm,
     goal_clustered_bootstrap,
     paired_risk_difference,
     simulate_power,
@@ -28,8 +29,9 @@ def print_fake_data(label: str, effect: float) -> None:
     records = simulate_records(N_GOALS, RHO, effect=effect, seed=1)
     rd = paired_risk_difference(records)
     boot = goal_clustered_bootstrap(records, n_boot=2000, seed=2)
-    fit = fit_mixed_effects(records)
-    self_term = fit.terms["is_self"]
+    lmm = fit_paired_difference_lmm(records)
+    logistic = fit_mixed_effects(records)
+    self_term = logistic.terms["is_self"]
     print(f"\n[{label}] n_goals={N_GOALS} rho={RHO} effect={effect}")
     print(
         "  paired RD="
@@ -43,10 +45,18 @@ def print_fake_data(label: str, effect: float) -> None:
         f"excludes_zero={boot.excludes_zero}"
     )
     print(
-        "  mixed-effects is_self: "
+        "  paired-difference LMM: "
+        f"estimate={lmm.estimate:.4f}, se={lmm.se:.4f}, "
+        f"t={lmm.t:.4f}, df={lmm.df}, p={lmm.p_value:.4g}, "
+        f"95% CI [{lmm.ci_low:.4f}, {lmm.ci_high:.4f}], "
+        f"random_intercept_sd={lmm.random_intercept_sd:.3f}, "
+        f"residual_sd={lmm.residual_sd:.3f}"
+    )
+    print(
+        "  binary logistic mixed-effects (exploratory, not preregistered): "
         f"beta={self_term.estimate:.4f}, se={self_term.se:.4f}, "
-        f"p={self_term.p_value:.4g}, converged={fit.converged}, "
-        f"random_intercept_sd={fit.random_intercept_sd:.3f}"
+        f"p={self_term.p_value:.4g}, converged={logistic.converged}, "
+        f"random_intercept_sd={logistic.random_intercept_sd:.3f}"
     )
 
 

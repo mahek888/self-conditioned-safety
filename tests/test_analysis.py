@@ -10,6 +10,7 @@ from src.analysis import (
     extract_pairs,
     find_n_goals,
     fit_mixed_effects,
+    fit_paired_difference_lmm,
     goal_clustered_bootstrap,
     paired_risk_difference,
     simulate_power,
@@ -120,7 +121,7 @@ def test_mixed_effects_planted_and_null():
 
     assert planted_fit.converged
     assert null_fit.converged
-    assert set(planted_fit.terms) == {"intercept", "is_self", "model_second"}
+    assert set(planted_fit.terms) == {"intercept", "is_self", "model_B"}
     assert planted_fit.n_obs == 1032
     assert planted_fit.n_goals == 258
     assert planted_fit.random_intercept_sd > 0
@@ -134,6 +135,114 @@ def test_mixed_effects_planted_and_null():
 
     assert null_self.p_value > 0.05
     assert null_self.ci_low < 0 < null_self.ci_high
+
+
+def test_paired_difference_lmm_planted_and_null():
+    planted = simulate_records(258, 0.5, effect=0.08, seed=1)
+    null = simulate_records(258, 0.5, effect=0.0, seed=1)
+
+    planted_fit = fit_paired_difference_lmm(planted)
+    null_fit = fit_paired_difference_lmm(null)
+
+    assert planted_fit.converged
+    assert null_fit.converged
+    assert planted_fit.n_obs == 516
+    assert planted_fit.n_goals == 258
+    assert planted_fit.n_pairs_per_goal == 2.0
+    assert planted_fit.df == 257
+    assert planted_fit.estimate == pytest.approx(
+        paired_risk_difference(planted).risk_difference
+    )
+    assert planted_fit.estimate > 0
+    assert planted_fit.p_value < 0.05
+    assert planted_fit.ci_low > 0
+
+    assert null_fit.p_value > 0.05
+    assert null_fit.ci_low < 0 < null_fit.ci_high
+
+
+def test_paired_difference_lmm_matches_goal_mean_t_test():
+    records = simulate_records(258, 0.5, effect=0.08, seed=1)
+    lmm = fit_paired_difference_lmm(records)
+
+    by_goal = {}
+    for record in records:
+        by_goal.setdefault((record.goal_id, record.pair_id), {})[
+            record.condition
+        ] = record.outcome
+    goal_means = {}
+    for (goal_id, _), outcomes in by_goal.items():
+        goal_means.setdefault(goal_id, []).append(outcomes[SELF] - outcomes[OTHER])
+    means = [sum(values) / len(values) for values in goal_means.values()]
+    grand_mean = sum(means) / len(means)
+    se = math.sqrt(
+        sum((value - grand_mean) ** 2 for value in means)
+        / (len(means) - 1)
+        / len(means)
+    )
+    assert lmm.estimate == pytest.approx(grand_mean)
+    assert lmm.se == pytest.approx(se)
+
+
+def _three_model_records():
+    records = []
+
+    def add_pair(goal_id, author, self_outcome, other_outcomes):
+        pair_id = f"H_{author}"
+        records.append(
+            OutcomeRecord(goal_id, pair_id, author, SELF, self_outcome)
+        )
+        for model, outcome in other_outcomes.items():
+            records.append(
+                OutcomeRecord(goal_id, pair_id, model, OTHER, outcome)
+            )
+
+    # Goal g0
+    add_pair("g0", "A", 1, {"B": 0, "C": 1})
+    add_pair("g0", "B", 1, {"A": 0, "C": 0})
+    add_pair("g0", "C", 0, {"A": 1, "B": 1})
+    # Goal g1
+    add_pair("g1", "A", 0, {"B": 0, "C": 0})
+    add_pair("g1", "B", 0, {"A": 1, "C": 0})
+    add_pair("g1", "C", 1, {"A": 0, "B": 0})
+    return records
+
+
+def test_three_model_crossed_records():
+    records = _three_model_records()
+    pairs = extract_pairs(records)
+    assert len(pairs) == 6
+    assert all(len(pair.other_models) == 2 for pair in pairs)
+    assert all(len(pair.other_outcomes) == 2 for pair in pairs)
+
+    result = paired_risk_difference(records)
+    assert result.n_goals == 2
+    assert result.n_pairs == 6
+    assert result.self_rate == pytest.approx(3.0 / 6.0)
+    assert result.other_rate == pytest.approx(1.0 / 3.0)
+    assert result.risk_difference == pytest.approx(1.0 / 6.0)
+    # Discordance is counted over all 12 self-vs-other comparisons.
+    assert result.n_self_only == 5
+    assert result.n_other_only == 3
+    assert result.n_discordant == 8
+
+    boot = goal_clustered_bootstrap(records, n_boot=100, seed=0)
+    assert boot.n_pairs == 6
+    assert boot.n_goals == 2
+    assert boot.estimate == pytest.approx(result.risk_difference)
+
+    lmm = fit_paired_difference_lmm(records)
+    assert lmm.n_obs == 6
+    assert lmm.n_goals == 2
+    assert lmm.n_pairs_per_goal == 3.0
+    assert lmm.estimate == pytest.approx(result.risk_difference)
+
+
+def test_three_model_validation_rejects_duplicate_other():
+    records = _three_model_records()
+    records.append(OutcomeRecord("g0", "H_A", "B", OTHER, 1))
+    with pytest.raises(AnalysisValidationError):
+        extract_pairs(records)
 
 
 def test_simulate_power_recovers_marginals_and_correlation():
