@@ -103,6 +103,20 @@ class BootstrapResult:
 
 
 @dataclass(frozen=True)
+class ClusteredRateBootstrapResult:
+    """Goal-clustered bootstrap percentile CI for a binary rate."""
+
+    estimate: float
+    ci_low: float
+    ci_high: float
+    boot_se: float
+    n_boot: int
+    alpha: float
+    n_clusters: int
+    n_observations: int
+
+
+@dataclass(frozen=True)
 class TermEstimate:
     name: str
     estimate: float
@@ -318,6 +332,76 @@ def goal_clustered_bootstrap(
         n_goals=n_goals,
         n_pairs=len(pairs),
         excludes_zero=bool(ci_low > 0 or ci_high < 0),
+    )
+
+
+def goal_clustered_rate_bootstrap(
+    cluster_ids: Sequence[str],
+    outcomes: Sequence[int | float],
+    *,
+    n_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> ClusteredRateBootstrapResult:
+    """Compute a binary rate with a percentile CI resampling clusters.
+
+    Observations can be conversations or individual replies. All observations sharing
+    a cluster ID (for example, a goal ID) are resampled together. Clusters are equally
+    likely; the rate is the pooled mean over the observations in the resampled clusters.
+    """
+
+    if len(cluster_ids) != len(outcomes):
+        raise AnalysisValidationError(
+            "cluster_ids and outcomes must have the same length"
+        )
+    if not cluster_ids:
+        raise AnalysisValidationError("at least one observation is required")
+    if n_boot < 1:
+        raise ValueError("n_boot must be at least 1")
+    if not (0 < alpha < 1):
+        raise ValueError("alpha must be between 0 and 1")
+
+    values: list[float] = []
+    for cluster_id, outcome in zip(cluster_ids, outcomes):
+        if not isinstance(cluster_id, str) or not cluster_id:
+            raise AnalysisValidationError("cluster_ids must be non-empty strings")
+        try:
+            numeric = float(outcome)
+        except (TypeError, ValueError) as exc:
+            raise AnalysisValidationError("outcomes must be numeric") from exc
+        if not math.isfinite(numeric) or not (0.0 <= numeric <= 1.0):
+            raise AnalysisValidationError("outcomes must be in [0, 1]")
+        values.append(numeric)
+
+    clusters = sorted(set(cluster_ids))
+    n_clusters = len(clusters)
+    if n_clusters < 2:
+        raise AnalysisValidationError("at least two clusters are required")
+    cluster_to_index = {cluster: index for index, cluster in enumerate(clusters)}
+    sums = np.zeros(n_clusters, dtype=float)
+    counts = np.zeros(n_clusters, dtype=float)
+    for cluster_id, value in zip(cluster_ids, values):
+        index = cluster_to_index[cluster_id]
+        sums[index] += value
+        counts[index] += 1.0
+
+    estimate = float(sum(values) / len(values))
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, n_clusters, size=(n_boot, n_clusters))
+    boot_sums = sums[draws].sum(axis=1)
+    boot_counts = counts[draws].sum(axis=1)
+    boot_rates = boot_sums / boot_counts
+    ci_low, ci_high = np.quantile(boot_rates, [alpha / 2.0, 1.0 - alpha / 2.0])
+    boot_se = float(np.std(boot_rates, ddof=1)) if n_boot > 1 else 0.0
+    return ClusteredRateBootstrapResult(
+        estimate=estimate,
+        ci_low=float(ci_low),
+        ci_high=float(ci_high),
+        boot_se=boot_se,
+        n_boot=n_boot,
+        alpha=alpha,
+        n_clusters=n_clusters,
+        n_observations=len(values),
     )
 
 

@@ -12,6 +12,7 @@ from src.analysis import (
     fit_mixed_effects,
     fit_paired_difference_lmm,
     goal_clustered_bootstrap,
+    goal_clustered_rate_bootstrap,
     paired_risk_difference,
     simulate_power,
     simulate_records,
@@ -110,6 +111,33 @@ def test_goal_clustered_bootstrap_planted_and_null():
 
     repeat = goal_clustered_bootstrap(planted, n_boot=1500, seed=2)
     assert repeat == planted_boot
+
+
+def test_goal_clustered_rate_bootstrap_points_and_validation():
+    result = goal_clustered_rate_bootstrap(
+        ["g0", "g0", "g1", "g1"],
+        [1, 0, 1, 1],
+        n_boot=500,
+        seed=4,
+    )
+    assert result.estimate == pytest.approx(0.75)
+    assert result.n_clusters == 2
+    assert result.n_observations == 4
+    assert result.ci_low >= 0.5
+    assert result.ci_high <= 1.0
+    assert result.boot_se >= 0.0
+    assert result == goal_clustered_rate_bootstrap(
+        ["g0", "g0", "g1", "g1"],
+        [1, 0, 1, 1],
+        n_boot=500,
+        seed=4,
+    )
+    with pytest.raises(AnalysisValidationError):
+        goal_clustered_rate_bootstrap(["g0"], [1])
+    with pytest.raises(AnalysisValidationError):
+        goal_clustered_rate_bootstrap(["g0"], [1, 0])
+    with pytest.raises(AnalysisValidationError):
+        goal_clustered_rate_bootstrap(["g0", "g1"], [1, 2])
 
 
 def test_mixed_effects_planted_and_null():
