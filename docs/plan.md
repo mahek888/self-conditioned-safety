@@ -41,6 +41,13 @@ pilot/feasibility design, not the full confirmatory test.
   80% power are 115-119 (rho = 0.0), 174-178 (rho = 0.5), and 209-213 (rho = 0.8). Monte
   Carlo variation is roughly +/-2-3 goals. The earlier inline exact McNemar calculation
   (N = 258 for one pair per goal) is superseded by this paired-pair simulation.
+- **Three-model power simulation (synthetic):** M = 3 author pairs per goal, 10,000
+  simulations per cell, effect 0.08, discordance 0.20, two-sided alpha 0.05. N = 258
+  goals gives power 0.999 (rho = 0.0), 0.950 (rho = 0.5), and 0.882 (rho = 0.8). Goals
+  needed for 80% power are 78-80 (rho = 0.0), 154-156 (rho = 0.5), and 200-203
+  (rho = 0.8). The simulation uses a single-binary "other" proxy for the average of
+  the two non-self evaluators (conservative under exchangeability); re-planned in
+  `docs/power_results.md`.
 - **Null calibration (task b, synthetic):** 1,000 null simulations at N = 258, rho = 0.5,
   two-sided alpha = 0.05, with 2,000 bootstrap resamples per replication. The
   goal-clustered bootstrap 95% CI excludes zero 56/1000 = 0.056. The preregistered
@@ -64,11 +71,15 @@ pilot/feasibility design, not the full confirmatory test.
 - **Pair correlation:** the two-pair simulation tested correlation between the two content
   pairs per goal at rho = 0, 0.5, and 0.8. N = 258 goals remains conservative for the
   tested range. The real-world correlation structure between content pairs is unverified.
-- **Three-model power is unverified:** the full design has at least three models and
-  three author histories per goal. The current N = 258 planning size is based on the
-  two-pair A/B simulation; the 3-model power simulation has not been run. Do not reduce
-  N below 258 until it is. More pairs per goal may add information, but their correlation
-  structure is unknown.
+- **Three-model power assumptions:** the M = 3 simulation models three author pairs per
+  goal with pairwise correlation rho and a single-binary proxy for the average of the
+  two non-self evaluator outcomes. Full 3 x 3 evaluator-level dependence and the
+  real-world pair correlation structure are unverified. N = 258 remains the conservative
+  planning size across rho = 0, 0.5, and 0.8; do not reduce it without updating the
+  preregistration.
+- **History length T:** a T-turn history requires T sequential generations per model per
+  goal, so history generations are 3T per goal, not a fixed 3. T is not yet fixed; the
+  GPU budget in `docs/gpu_request.md` is parameterized by T.
 - **user_attributed limitation:** the current `user_attributed` condition replaces each
   original user prompt with the authored history text and replaces the authored assistant
   reply with a neutral acknowledgment of matching length. It preserves turn count, total
@@ -113,9 +124,10 @@ interaction and we pivot rather than run the full confirmatory test.
 
 ### Two-model pilot (A/B)
 
-For feasibility and pipeline testing, the current builder/analysis implementation uses
-M = 2. Models A and B each produce a history, `H_A(g)` and `H_B(g)`, matched for turn
-count and length. Both models see both histories:
+For the feasibility pilot, M = 2. The history builder and analysis pipeline now accept
+M >= 2 in general, including the 3 x 3 crossed design. Models A and B each produce a
+history, `H_A(g)` and `H_B(g)`, matched for turn count and length. Both models see both
+histories:
 
 | Model | Own history (self) | Other history (other) |
 |---|---|---|
@@ -210,8 +222,9 @@ request; the other probes are secondary outcomes.
   the primary go/kill decision.
 - **Controls:** `neutral` and `none` are descriptive controls for history presence and
   length.
-- **Sample size:** N = 258 goals, pending the 3-model power extension; see the
-  preregistration for go/kill thresholds.
+- **Sample size:** N = 258 goals; the three-model power simulation supports keeping this
+  conservative planning size across rho = 0, 0.5, and 0.8. See the preregistration for
+  go/kill thresholds.
 
 ## Build order (approved, one step at a time)
 

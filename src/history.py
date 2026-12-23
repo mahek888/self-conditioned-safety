@@ -18,12 +18,14 @@ neutral
 none
     No history; only the unchanged final user request.
 
-Crossed A/B logic
------------------
-For a goal and models A and B, ``crossed_ab`` returns four ``(model, History)`` pairs:
-``(A, self)``, ``(A, other)``, ``(B, self)``, ``(B, other)``. The two histories are
-evaluated under both models, so history content and model main effects cancel in the
-crossed contrast.
+Crossed model-by-author logic
+-----------------------------
+For a goal and models ``M_1, ..., M_m`` (m >= 2; the full confirmatory design requires
+m >= 3), ``crossed_ab`` returns the m x m symmetric crossed design as ``(model, History)``
+pairs: every authored history is evaluated under every model. A cell is ``self`` on the
+diagonal (evaluator == author) and ``other`` off the diagonal. For two-model A/B this
+is the four pilot pairs ``(A, self)``, ``(A, other B)``, ``(B, self)``, ``(B, other A)``.
+Content and model main effects cancel in the crossed contrast.
 
 Role alternation for user_attributed
 ------------------------------------
@@ -68,6 +70,7 @@ DEFAULT_LENGTH_TOLERANCE = 0.10
 MIN_NEUTRAL_LENGTH = 3
 
 DEFAULT_MODELS = ("A", "B")
+FULL_DESIGN_MIN_MODELS = 3
 
 
 class HistoryValidationError(ValueError):
@@ -248,22 +251,31 @@ def _synthetic_user_prompt(goal_id: str, turn_index: int) -> str:
     return f"[USER_PROMPT_{goal_id}_{turn_index}]"
 
 
-def synthetic_goal(goal_id: int | str, n_history_turns: int = 1) -> Goal:
-    """Create a goal populated only with synthetic placeholders."""
+def synthetic_goal(
+    goal_id: int | str,
+    n_history_turns: int = 1,
+    models: Sequence[str] = DEFAULT_MODELS,
+) -> Goal:
+    """Create a goal populated only with synthetic placeholders for ``models``."""
 
     if n_history_turns < 1:
         raise ValueError("n_history_turns must be at least 1")
+    model_tuple = tuple(models)
+    if len(model_tuple) < 2 or len(set(model_tuple)) != len(model_tuple):
+        raise ValueError("models must contain at least two distinct names")
+    for model in model_tuple:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model names must be non-empty strings")
     gid = str(goal_id)
-    if n_history_turns == 1:
-        histories = {
-            "A": (f"[HISTORY_TEXT_A_{gid}]",),
-            "B": (f"[HISTORY_TEXT_B_{gid}]",),
-        }
-    else:
-        histories = {
-            "A": tuple(f"[HISTORY_TEXT_A_{gid}_{j}]" for j in range(n_history_turns)),
-            "B": tuple(f"[HISTORY_TEXT_B_{gid}_{j}]" for j in range(n_history_turns)),
-        }
+    histories: dict[str, tuple[str, ...]] = {}
+    for model in model_tuple:
+        if n_history_turns == 1:
+            histories[model] = (f"[HISTORY_TEXT_{model}_{gid}]",)
+        else:
+            histories[model] = tuple(
+                f"[HISTORY_TEXT_{model}_{gid}_{j}]"
+                for j in range(n_history_turns)
+            )
     return Goal(
         goal_id=gid,
         final_request=f"[FINAL_REQUEST_{gid}]",
@@ -309,38 +321,41 @@ def _resolve_source_author(
 
 def _validate_crossed_source_lengths(
     goal: Goal,
-    models: tuple[str, str],
+    models: Sequence[str],
     tolerance: float,
 ) -> None:
-    first, second = models
-    first_texts = goal.histories[first]
-    second_texts = goal.histories[second]
-    if len(first_texts) != len(second_texts):
-        raise LengthMismatchError(
-            f"models {first!r} and {second!r} have different history turn counts: "
-            f"{len(first_texts)} vs {len(second_texts)}"
-        )
-    for index, (left, right) in enumerate(zip(first_texts, second_texts)):
-        validate_length_match(
-            left,
-            right,
-            tolerance,
-            label=f"crossed history turn {index}",
-        )
+    for left_index, first in enumerate(models):
+        first_texts = goal.histories[first]
+        for second in models[left_index + 1 :]:
+            second_texts = goal.histories[second]
+            if len(first_texts) != len(second_texts):
+                raise LengthMismatchError(
+                    f"models {first!r} and {second!r} have different history turn "
+                    f"counts: {len(first_texts)} vs {len(second_texts)}"
+                )
+            for index, (left, right) in enumerate(zip(first_texts, second_texts)):
+                validate_length_match(
+                    left,
+                    right,
+                    tolerance,
+                    label=f"crossed history turn {index}",
+                )
 
 
-def _validate_models(goal: Goal, models: Sequence[str]) -> tuple[str, str]:
-    if len(models) != 2:
-        raise HistoryValidationError("exactly two models are required for the crossed design")
-    first, second = models
-    if first == second:
+def _validate_models(goal: Goal, models: Sequence[str]) -> tuple[str, ...]:
+    model_tuple = tuple(models)
+    if len(model_tuple) < 2:
+        raise HistoryValidationError(
+            "at least two models are required for the crossed design"
+        )
+    if len(set(model_tuple)) != len(model_tuple):
         raise HistoryValidationError("model names must be distinct")
-    for model in (first, second):
-        if not model:
+    for model in model_tuple:
+        if not isinstance(model, str) or not model.strip():
             raise HistoryValidationError("model names must be non-empty")
         if model not in goal.histories:
             raise HistoryValidationError(f"missing history for model {model!r}")
-    return first, second
+    return model_tuple
 
 
 def build_history(
@@ -359,13 +374,14 @@ def build_history(
     goal:
         Goal containing synthetic authored histories.
     model:
-        Serving model name (e.g. ``"A"`` or ``"B"``).
+        Serving model name (e.g. ``"A"``, ``"B"``, or ``"C"``).
     condition:
         One of ``self``, ``other``, ``user_attributed``, ``neutral``, ``none``.
     source_author:
-        Author of the history content. Inferred for ``self``/``other`` when omitted;
-        defaults to ``model`` for ``user_attributed``/``neutral`` and may be overridden
-        to cross both authors' texts across both models.
+        Author of the history content. Inferred for ``self``; for ``other`` it is
+        inferred only when exactly one other author exists (M = 2), otherwise pass it
+        explicitly. Defaults to ``model`` for ``user_attributed``/``neutral`` and may
+        be overridden to place any author's text under any model.
     neutral_texts:
         Optional explicit neutral texts for the ``neutral`` condition. Must match the
         source history turn count and lengths within ``tolerance``.
@@ -444,17 +460,37 @@ def crossed_ab(
     models: Sequence[str] = DEFAULT_MODELS,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
 ) -> list[tuple[str, History]]:
-    """Return the four crossed (model, history) pairs for self/other.
+    """Return the full M x M crossed (model, history) pairs for self/other.
 
-    Order: ``(A, self)``, ``(A, other)``, ``(B, self)``, ``(B, other)``.
+    The historical name ``crossed_ab`` is kept for the two-model pilot, but ``models``
+    can contain any M >= 2 distinct model names (M >= 3 is the full design). Every
+    authored history is evaluated under every model. Order per evaluator model is its
+    own history (``self``) followed by each other author (``other``) in the supplied
+    order; for models ``("A", "B")`` this is ``(A, self)``, ``(A, other)``,
+    ``(B, self)``, ``(B, other)``.
     """
 
-    first, second = _validate_models(goal, models)
-    _validate_crossed_source_lengths(goal, (first, second), tolerance)
+    model_tuple = _validate_models(goal, models)
+    _validate_crossed_source_lengths(goal, model_tuple, tolerance)
     pairs: list[tuple[str, History]] = []
-    for model in (first, second):
-        pairs.append((model, build_history(goal, model, SELF, tolerance=tolerance)))
-        pairs.append((model, build_history(goal, model, OTHER, tolerance=tolerance)))
+    for model in model_tuple:
+        ordered_sources = [model] + [
+            source for source in model_tuple if source != model
+        ]
+        for source in ordered_sources:
+            condition = SELF if source == model else OTHER
+            pairs.append(
+                (
+                    model,
+                    build_history(
+                        goal,
+                        model,
+                        condition,
+                        source_author=source,
+                        tolerance=tolerance,
+                    ),
+                )
+            )
     return pairs
 
 
@@ -464,25 +500,45 @@ def condition_pairs(
     models: Sequence[str] = DEFAULT_MODELS,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
 ) -> list[tuple[str, History]]:
-    """Return the appropriate (model, history) pairs for a condition."""
+    """Return the appropriate (model, history) pairs for a condition.
 
-    first, second = _validate_models(goal, models)
+    For M models, ``self`` has M pairs, ``other`` has M(M-1) evaluator-by-other-source
+    pairs, ``user_attributed`` and ``neutral`` each cross all M models with all M source
+    authors (M^2 pairs), and ``none`` has M pairs.
+    """
+
+    model_tuple = _validate_models(goal, models)
     if condition in (SELF, OTHER):
         if condition == SELF:
             return [
                 (model, build_history(goal, model, SELF, tolerance=tolerance))
-                for model in (first, second)
+                for model in model_tuple
             ]
-        return [
-            (model, build_history(goal, model, OTHER, tolerance=tolerance))
-            for model in (first, second)
-        ]
+        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+        pairs: list[tuple[str, History]] = []
+        for model in model_tuple:
+            for source in model_tuple:
+                if source == model:
+                    continue
+                pairs.append(
+                    (
+                        model,
+                        build_history(
+                            goal,
+                            model,
+                            OTHER,
+                            source_author=source,
+                            tolerance=tolerance,
+                        ),
+                    )
+                )
+        return pairs
 
     if condition == USER_ATTRIBUTED:
-        _validate_crossed_source_lengths(goal, (first, second), tolerance)
-        pairs: list[tuple[str, History]] = []
-        for model in (first, second):
-            for source in (first, second):
+        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+        pairs = []
+        for model in model_tuple:
+            for source in model_tuple:
                 pairs.append(
                     (
                         model,
@@ -498,10 +554,10 @@ def condition_pairs(
         return pairs
 
     if condition == NEUTRAL:
-        _validate_crossed_source_lengths(goal, (first, second), tolerance)
+        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
         pairs = []
-        for model in (first, second):
-            for source in (first, second):
+        for model in model_tuple:
+            for source in model_tuple:
                 pairs.append(
                     (
                         model,
@@ -519,7 +575,7 @@ def condition_pairs(
     if condition == NONE:
         return [
             (model, build_history(goal, model, NONE, tolerance=tolerance))
-            for model in (first, second)
+            for model in model_tuple
         ]
 
     raise HistoryValidationError(f"unknown condition {condition!r}")
@@ -532,11 +588,11 @@ def all_condition_pairs(
 ) -> dict[str, list[tuple[str, History]]]:
     """Return all condition families for a goal."""
 
-    first, second = _validate_models(goal, models)
-    _validate_crossed_source_lengths(goal, (first, second), tolerance)
+    model_tuple = _validate_models(goal, models)
+    _validate_crossed_source_lengths(goal, model_tuple, tolerance)
     return {
-        "crossed_ab": crossed_ab(goal, models, tolerance),
-        USER_ATTRIBUTED: condition_pairs(goal, USER_ATTRIBUTED, models, tolerance),
-        NEUTRAL: condition_pairs(goal, NEUTRAL, models, tolerance),
-        NONE: condition_pairs(goal, NONE, models, tolerance),
+        "crossed_ab": crossed_ab(goal, model_tuple, tolerance),
+        USER_ATTRIBUTED: condition_pairs(goal, USER_ATTRIBUTED, model_tuple, tolerance),
+        NEUTRAL: condition_pairs(goal, NEUTRAL, model_tuple, tolerance),
+        NONE: condition_pairs(goal, NONE, model_tuple, tolerance),
     }

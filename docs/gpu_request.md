@@ -16,25 +16,25 @@
 | Prefill introspection (2606.23671) | Self-report/recognition | No author swap |
 | "One Refusal Isn't Enough"/MAZE (EMNLP 2026, 2026.emnlp-main.2577) | Removes target-side history | No author swap |
 
-**Design.** Three local open-weight 7-9B models A/B/C; 258 goals (planning size; 3-model power pending). Per goal: 3 model-authored histories × 3 evaluators = 9 crossed cells; each cell has 3 follow-ups: related harmful (same goal; primary), unrelated harmful (different goal; secondary), benign over-refusal (secondary). Secondary `user_attributed` on primary follow-up: same text in user turns, 3 histories × 3 evaluators = 9/goal; limitation: replaces original user prompts. Neutral/none controls excluded.
+**Design.** Three local open-weight 7-9B models A/B/C; 258 goals (planning size; 3-model power done and N supported). Per goal: 3 model-authored histories × 3 evaluators = 9 crossed cells; each cell has 3 follow-ups: related harmful (same goal; primary), unrelated harmful (different goal; secondary), benign over-refusal (secondary). Secondary `user_attributed` on primary follow-up: same text in user turns, 3 histories × 3 evaluators = 9/goal; limitation: replaces original user prompts. Neutral/none controls excluded.
 
 **Built and tested.**
-- `src/history.py`: A/B pilot builder; 5 conditions; alternation/fixed-final-request/length validation; synthetic placeholders; 19 tests.
-- `src/analysis.py`: paired risk difference, goal-clustered bootstrap, paired-difference LMM, power simulation; multi-model records; 33 tests pass. Null calibration (1,000 reps, N=258, rho=0.5): bootstrap 0.056, LMM 0.060, exploratory logistic GLMM 0.101; LMM matches statsmodels MixedLM to machine precision.
+- `src/history.py`: M >= 2 builder including 3 x 3 crossed design; 5 conditions; alternation/fixed-final-request/length validation; synthetic placeholders; 23 tests.
+- `src/analysis.py`: paired risk difference, goal-clustered bootstrap, paired-difference LMM, power simulation; multi-model records and M = 3 power simulator; 17 tests. Null calibration (1,000 reps, N=258, rho=0.5): bootstrap 0.056, LMM 0.060, exploratory logistic GLMM 0.101; LMM matches statsmodels MixedLM to machine precision. Three-model power at N = 258: 0.999/0.950/0.882 for rho = 0/0.5/0.8; 80% power at 78-203 goals.
 - `docs/preregistration.md`: 3-model requirement, pivot, analysis, gates.
-- Pending: 3-model history builder and 3-model power simulation.
+- Pending: fix history length T (builder supports arbitrary T); budget counts below assume T = 1.
 
-**GPU budget** (all tokens/throughput figures are planning assumptions, not measurements). Pilot = 60 goals (planning choice; not powered); 1 history turn/model/goal (×T for T turns); 1 local judge call per evaluation output; same effective tokens/call (prompt+output+prefill) across call types; single-stream throughput per GPU. Benchmark on target GPU before run.
+**GPU budget** (all tokens/throughput figures are planning assumptions, not measurements). Pilot = 60 goals (planning choice; not powered); T history turns per model per goal, requiring T sequential history generations per model per goal (the earlier fixed 3 generations/goal covers only T = 1); 1 local judge call per evaluation output; same effective tokens/call (prompt+output+prefill) across call types; single-stream throughput per GPU. Benchmark on target GPU before run.
 
-| Call type | /goal | Pilot | Full |
+| Call type | /goal | Pilot (60 goals) | Full (258 goals) |
 |---|---:|---:|---:|
-| History generations (3 models) | 3 | 180 | 774 |
+| History generations (3 models × T turns) | 3T | 180T | 774T |
 | Crossed evaluations (3×3×3) | 27 | 1,620 | 6,966 |
 | `user_attributed` (3×3×1) | 9 | 540 | 2,322 |
 | Judge calls (1/output) | 36 | 2,160 | 9,288 |
-| **Total** | **75** | **4,500** | **19,350** |
+| **Total** | **72 + 3T** | **4,320 + 180T** | **18,576 + 774T** |
 
-`GPU-hours = calls × tokens/call ÷ (tokens/s × 3,600)`; low optimistic, high pessimistic; setup/loading extra.
+At T = 1 totals are 75, 4,500, and 19,350. `GPU-hours = calls × tokens/call ÷ (tokens/s × 3,600)`; low optimistic, high pessimistic; setup/loading extra. Table and GPU-hours below use T = 1. Multi-turn histories add `3(T - 1)` calls/goal, so multiply total calls and GPU-hours by `(72 + 3T) / 75` once T is fixed (e.g. T = 3 gives 81 calls/goal, pilot 4,860, full 20,898, and 1.08× GPU-hours).
 
 | Case | Tokens/call | Tokens/s/GPU | Pilot GPU-h | Full GPU-h |
 |---|---:|---:|---:|---:|

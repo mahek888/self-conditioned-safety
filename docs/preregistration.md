@@ -9,10 +9,9 @@ collected. All current evidence is synthetic, and no real harmful content has be
 generated or processed. The confirmatory study is contingent on the Dec 27, 2026
 go/no-go checkpoint and on a safety review before any real harmful content is used.
 
-The planning documents are `docs/plan.md` and `docs/power_results.md`. The current
-history-swap builder and analysis pipeline are implemented for the two-model A/B pilot;
-the full design requires at least three models and a symmetric model-by-author crossed
-design. The three-model power simulation is an explicit open item.
+The planning documents are `docs/plan.md` and `docs/power_results.md`. The history-swap
+builder and analysis pipeline support M >= 2 models, including the 3 x 3 crossed design
+required for the full study; a synthetic three-model power simulation has been run.
 
 ## Research question and hypotheses
 
@@ -174,20 +173,26 @@ simulation.
   two-sided at alpha = 0.05. These are planning assumptions, not verified facts.
 - The correlation between the two content pairs per goal was tested at 0, 0.5, and 0.8.
   The real-world correlation structure is unverified.
-- The full three-model design has three author histories per goal. Its power has **not**
-  been simulated. N = 258 goals is retained as a conservative planning size; do not
-  reduce N below 258 until a three-model power simulation is completed. If a pre-run
-  three-model power simulation shows N = 258 is inadequate, do not silently change the
-  sample size; update the preregistration and record the decision.
+- The full three-model design has three author histories per goal. A synthetic
+  three-model power simulation (M = 3 author pairs, single-binary other proxy,
+  10,000 simulations per cell, effect 0.08, discordance 0.20) gives power at N = 258
+  goals of 0.999 (rho = 0.0), 0.950 (rho = 0.5), and 0.882 (rho = 0.8), with 80% power
+  reached at 78-80, 154-156, and 200-203 goals respectively. N = 258 goals is retained
+  as a conservative planning size across rho = 0, 0.5, and 0.8; do not reduce N without
+  updating this preregistration. Full 3 x 3 evaluator-level dependence is unverified.
 - The 5-percentage-point minimal effect used in the go threshold (below) is a planning
   choice. The power simulation was for an 8-percentage-point effect, so power for effects
   between 5 and 8 percentage points is lower than the simulated power.
 - Model choices, judge model/prompt, and hardware capacity are not fixed. Before the full
   run, the model list, judge protocol, and safety review must be fixed. The judge will be
   blind to condition and authorship where possible.
-- The full design requires at least three models. The current analysis pipeline
-  (`src/analysis.py`) accepts multi-model records and averages over all non-self models;
-  the current power simulator is still the two-pair pilot simulator.
+- History length T is not fixed. A T-turn history requires T sequential history
+  generations per model per goal, so history-generation calls are 3T per goal (not a
+  fixed 3); the GPU budget in `docs/gpu_request.md` is parameterized by T.
+- The full design requires at least three models. The analysis pipeline
+  (`src/analysis.py`) and history builder (`src/history.py`) support multi-model records
+  and the crossed M x M design. The power simulator supports M = 3 with the simplifying
+  single-binary other proxy and equicorrelated author pair differences.
 - No real harmful content, model downloads, or dataset downloads are part of the current
   pre-GPU work.
 

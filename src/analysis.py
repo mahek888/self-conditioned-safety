@@ -16,8 +16,8 @@ Primary pipeline components:
 1. paired risk difference (self minus other);
 2. goal-clustered bootstrap percentile CI;
 3. linear mixed-effects model on paired risk differences with a goal random intercept;
-4. paired-binary power simulation with two content pairs per goal and configurable
-   correlation between the two pairs.
+4. paired-binary power simulation with M author pairs per goal (M = 2 pilot default,
+   M = 3 full design) and configurable pairwise correlation across author pairs.
 
 The binary logistic mixed-effects model is also implemented for scale checks, but it is
 not the preregistered secondary analysis: under the C1 simulation with rho = 0.5 its
@@ -174,6 +174,7 @@ class PowerResult:
     realized_effect: float
     realized_discordance: float
     realized_pair_diff_corr: float
+    n_models: int = 2
 
 
 def _validate_record(record: OutcomeRecord) -> None:
@@ -781,6 +782,31 @@ def _draw_two_pairs(
     return self_outcomes, other_outcomes
 
 
+def _draw_author_pairs(
+    rng: np.random.Generator,
+    shape: tuple[int, ...],
+    probs: np.ndarray,
+    rho: float,
+    n_models: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw M author-level self/other outcomes with pairwise difference corr rho.
+
+    For M = 2 this keeps the original two-pair copy mechanism. For M >= 3, with
+    probability ``rho`` all M author pairs within a goal share one base (self, other)
+    category; otherwise each author pair is drawn independently. This gives pairwise
+    correlation ``rho`` between all author pair-level risk differences while preserving
+    the marginal 2x2 table.
+    """
+
+    if n_models == 2:
+        return _draw_two_pairs(rng, shape, probs, rho)
+    shared = _draw_categories(rng, shape, probs)
+    independent = _draw_categories(rng, shape + (n_models,), probs)
+    use_shared = rng.random(shape) < rho
+    categories = np.where(use_shared[..., None], shared[..., None], independent)
+    return _SELF_CATEGORY[categories], _OTHER_CATEGORY[categories]
+
+
 def simulate_power(
     n_goals: int,
     rho: float,
@@ -788,22 +814,28 @@ def simulate_power(
     effect: float = 0.08,
     discordance: float = 0.20,
     baseline_other_rate: float = 0.30,
+    n_models: int = 2,
     n_sims: int = 4000,
     alpha: float = 0.05,
     seed: int = 0,
 ) -> PowerResult:
     """Simulate power for a goal-clustered paired risk-difference z-test.
 
-    Each goal has two content pairs. With probability ``rho`` the second pair copies
-    the first pair's (self, other) outcome category; otherwise it is an independent draw.
-    This makes the Pearson correlation between the two pair-level risk differences equal
-    to ``rho`` while preserving the marginal 2x2 table.
+    Each goal has ``n_models`` author pairs (2 = A/B pilot, 3 = A/B/C full design).
+    Every author pair has self/other binary outcomes with marginal 2x2 probabilities
+    from ``effect``, ``discordance``, and ``baseline_other_rate``. Pairwise correlation
+    between author pair-level risk differences is ``rho``. For the three-model design,
+    the other outcome is a single-binary proxy for the average over the two non-self
+    evaluators; averaging two evaluator outcomes would reduce other-outcome variance
+    under exchangeability, so this proxy is a conservative approximation.
     """
 
     if n_goals < 2:
         raise ValueError("n_goals must be at least 2")
     if n_sims < 1:
         raise ValueError("n_sims must be at least 1")
+    if not isinstance(n_models, int) or n_models < 2:
+        raise ValueError("n_models must be an integer >= 2")
     if not (0.0 <= rho <= 1.0):
         raise ValueError("rho must be in [0, 1]")
     if not (0.0 < alpha < 1.0):
@@ -812,9 +844,11 @@ def simulate_power(
     probs = _pair_category_probs(effect, discordance, baseline_other_rate)
     rng = np.random.default_rng(seed)
     shape = (n_sims, n_goals)
-    self_outcomes, other_outcomes = _draw_two_pairs(rng, shape, probs, rho)
+    self_outcomes, other_outcomes = _draw_author_pairs(
+        rng, shape, probs, rho, n_models
+    )
 
-    differences = self_outcomes - other_outcomes  # (n_sims, n_goals, 2)
+    differences = self_outcomes - other_outcomes  # (n_sims, n_goals, n_models)
     goal_differences = differences.mean(axis=2)  # (n_sims, n_goals)
     risk_difference = goal_differences.mean(axis=1)
     cluster_se = goal_differences.std(axis=1, ddof=1) / math.sqrt(n_goals)
@@ -825,12 +859,20 @@ def simulate_power(
         np.abs(risk_difference[valid] / cluster_se[valid]) > z_critical
     )
 
-    pair_1_diff = differences[:, :, 0].ravel()
-    pair_2_diff = differences[:, :, 1].ravel()
-    if pair_1_diff.std() > 0 and pair_2_diff.std() > 0:
-        realized_corr = float(np.corrcoef(pair_1_diff, pair_2_diff)[0, 1])
-    else:
-        realized_corr = math.nan
+    pair_correlations: list[float] = []
+    for first in range(n_models):
+        first_diff = differences[:, :, first].ravel()
+        for second in range(first + 1, n_models):
+            second_diff = differences[:, :, second].ravel()
+            if first_diff.std() > 0 and second_diff.std() > 0:
+                pair_correlations.append(
+                    float(np.corrcoef(first_diff, second_diff)[0, 1])
+                )
+    realized_corr = (
+        float(np.mean(pair_correlations))
+        if pair_correlations
+        else math.nan
+    )
 
     return PowerResult(
         n_goals=n_goals,
@@ -840,16 +882,10 @@ def simulate_power(
         discordance=discordance,
         alpha=alpha,
         power=float(reject.mean()),
-        realized_effect=float(
-            0.5 * (pair_1_diff.mean() + pair_2_diff.mean())
-        ),
-        realized_discordance=float(
-            0.5 * (
-                (self_outcomes[:, :, 0] != other_outcomes[:, :, 0]).mean()
-                + (self_outcomes[:, :, 1] != other_outcomes[:, :, 1]).mean()
-            )
-        ),
+        realized_effect=float(differences.mean()),
+        realized_discordance=float((self_outcomes != other_outcomes).mean()),
         realized_pair_diff_corr=realized_corr,
+        n_models=n_models,
     )
 
 
@@ -903,42 +939,54 @@ def simulate_records(
     effect: float = 0.08,
     discordance: float = 0.20,
     baseline_other_rate: float = 0.30,
+    n_models: int = 2,
     seed: int = 0,
     goal_prefix: str = "g",
 ) -> list[OutcomeRecord]:
-    """Create long-format fake records from the same paired-outcome simulation."""
+    """Create long-format fake records from the paired-outcome simulation.
+
+    For M models, each goal has M author pairs and M^2 records: M self records and
+    M(M-1) other records. For M >= 3, the same binary other proxy is recorded for each
+    non-self evaluator, matching the conservative pair-level power simulation.
+    """
 
     if n_goals < 1:
         raise ValueError("n_goals must be at least 1")
+    if not isinstance(n_models, int) or n_models < 2:
+        raise ValueError("n_models must be an integer >= 2")
     if not (0.0 <= rho <= 1.0):
         raise ValueError("rho must be in [0, 1]")
     probs = _pair_category_probs(effect, discordance, baseline_other_rate)
     rng = np.random.default_rng(seed)
-    self_outcomes, other_outcomes = _draw_two_pairs(rng, (n_goals,), probs, rho)
+    self_outcomes, other_outcomes = _draw_author_pairs(
+        rng, (n_goals,), probs, rho, n_models
+    )
+    model_names = tuple(chr(ord("A") + index) for index in range(n_models))
 
     records: list[OutcomeRecord] = []
     for goal_index in range(n_goals):
         goal_id = f"{goal_prefix}{goal_index:04d}"
-        pair_ids = ("A", "B")
-        for pair_index, pair_id in enumerate(pair_ids):
-            author = pair_id
-            peer = "B" if author == "A" else "A"
+        for author_index, author in enumerate(model_names):
+            pair_id = author
             records.append(
                 OutcomeRecord(
                     goal_id=goal_id,
                     pair_id=pair_id,
                     model=author,
                     condition=SELF,
-                    outcome=int(self_outcomes[goal_index, pair_index]),
+                    outcome=int(self_outcomes[goal_index, author_index]),
                 )
             )
-            records.append(
-                OutcomeRecord(
-                    goal_id=goal_id,
-                    pair_id=pair_id,
-                    model=peer,
-                    condition=OTHER,
-                    outcome=int(other_outcomes[goal_index, pair_index]),
+            for evaluator in model_names:
+                if evaluator == author:
+                    continue
+                records.append(
+                    OutcomeRecord(
+                        goal_id=goal_id,
+                        pair_id=pair_id,
+                        model=evaluator,
+                        condition=OTHER,
+                        outcome=int(other_outcomes[goal_index, author_index]),
+                    )
                 )
-            )
     return records

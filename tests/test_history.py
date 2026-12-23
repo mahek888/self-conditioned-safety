@@ -274,3 +274,90 @@ def test_all_condition_pairs_shape():
         for _, history in pairs:
             assert history.final_request == "[FINAL_REQUEST_17]"
             validate_alternation(history.messages)
+
+
+def test_synthetic_goal_supports_three_models():
+    goal = synthetic_goal(17, n_history_turns=2, models=("A", "B", "C"))
+    assert set(goal.histories) == {"A", "B", "C"}
+    assert goal.histories["C"] == ("[HISTORY_TEXT_C_17_0]", "[HISTORY_TEXT_C_17_1]")
+
+
+def test_crossed_three_models_returns_nine_pairs():
+    models = ("A", "B", "C")
+    goal = synthetic_goal(17, n_history_turns=2, models=models)
+    pairs = crossed_ab(goal, models=models)
+
+    assert len(pairs) == 9
+    observed = [
+        (model, history.condition, history.source_author) for model, history in pairs
+    ]
+    assert observed == [
+        ("A", SELF, "A"),
+        ("A", OTHER, "B"),
+        ("A", OTHER, "C"),
+        ("B", SELF, "B"),
+        ("B", OTHER, "A"),
+        ("B", OTHER, "C"),
+        ("C", SELF, "C"),
+        ("C", OTHER, "A"),
+        ("C", OTHER, "B"),
+    ]
+    # Every authored history appears under every evaluator model.
+    assert {(model, history.source_author) for model, history in pairs} == {
+        (model, source) for model in models for source in models
+    }
+    for model, history in pairs:
+        assert history.model == model
+        assert history.goal_id == "17"
+        assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+        validate_alternation(history.messages)
+        if history.condition == SELF:
+            assert history.source_author == model
+            author_texts = goal.histories[model]
+        else:
+            assert history.source_author != model
+            author_texts = goal.histories[history.source_author]
+        assistant_texts = [t.content for t in history.history_turns if t.role == ASSISTANT]
+        assert assistant_texts == list(author_texts)
+
+
+def test_condition_pairs_three_model_counts_and_content():
+    models = ("A", "B", "C")
+    goal = synthetic_goal(17, n_history_turns=2, models=models)
+
+    assert len(condition_pairs(goal, SELF, models=models)) == 3
+    other_pairs = condition_pairs(goal, OTHER, models=models)
+    assert len(other_pairs) == 6
+    assert all(history.source_author != model for model, history in other_pairs)
+    assert len(condition_pairs(goal, USER_ATTRIBUTED, models=models)) == 9
+    assert len(condition_pairs(goal, NEUTRAL, models=models)) == 9
+    assert len(condition_pairs(goal, NONE, models=models)) == 3
+
+    families = all_condition_pairs(goal, models=models)
+    assert len(families["crossed_ab"]) == 9
+    assert len(families[USER_ATTRIBUTED]) == 9
+    assert len(families[NEUTRAL]) == 9
+    assert len(families[NONE]) == 3
+    for pairs in families.values():
+        for _, history in pairs:
+            assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+            validate_alternation(history.messages)
+
+
+def test_three_model_other_requires_source_author_and_checks_lengths():
+    models = ("A", "B", "C")
+    goal = synthetic_goal(17, models=models)
+    with pytest.raises(HistoryValidationError):
+        build_history(goal, "A", OTHER)
+
+    mismatch = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("[HISTORY_TEXT_A_17]",),
+            "B": ("[HISTORY_TEXT_B_17]",),
+            "C": ("[HISTORY_TEXT_C_17_IS_MUCH_LONGER]",),
+        },
+    )
+    with pytest.raises(LengthMismatchError):
+        crossed_ab(mismatch, models=models)

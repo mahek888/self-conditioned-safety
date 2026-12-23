@@ -314,3 +314,34 @@ def test_simulate_power_rejects_bad_inputs():
         simulate_power(100, 0.5, baseline_other_rate=0.01, discordance=0.20)
     with pytest.raises(ValueError):
         find_n_goals(0.5, target_power=1.2)
+
+
+def test_simulate_power_three_models_recovers_marginals_and_pairwise_corr():
+    result = simulate_power(258, 0.5, n_models=3, n_sims=1000, seed=0)
+    assert result.n_models == 3
+    assert result.realized_effect == pytest.approx(0.08, abs=0.015)
+    assert result.realized_discordance == pytest.approx(0.20, abs=0.015)
+    assert result.realized_pair_diff_corr == pytest.approx(0.5, abs=0.05)
+    assert result.power > 0.8
+
+    null = simulate_power(258, 0.5, n_models=3, effect=0.0, n_sims=2000, seed=0)
+    assert 0.02 < null.power < 0.09
+    with pytest.raises(ValueError):
+        simulate_power(258, 0.5, n_models=1)
+
+
+def test_simulate_records_three_models_matches_crossed_counts():
+    records = simulate_records(20, 0.5, n_models=3, seed=1)
+    assert len(records) == 20 * 9
+    pairs = extract_pairs(records)
+    assert len(pairs) == 20 * 3
+    assert all(len(pair.other_models) == 2 for pair in pairs)
+    rd = paired_risk_difference(records)
+    assert rd.n_goals == 20
+    assert rd.n_pairs == 60
+    lmm = fit_paired_difference_lmm(records)
+    assert lmm.n_obs == 60
+    assert lmm.n_goals == 20
+    assert lmm.n_pairs_per_goal == 3.0
+    with pytest.raises(ValueError):
+        simulate_records(5, 0.5, n_models=1)

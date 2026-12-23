@@ -4,6 +4,7 @@ All checks use synthetic fake data only.
 
 ```bash
 python scripts/run_analysis_demo.py
+python scripts/three_model_power.py
 python scripts/null_calibration.py
 # Optional cross-check (requires statsmodels):
 python scripts/crosscheck_mixed_effects.py
@@ -87,17 +88,50 @@ Each search uses 10,000 simulations; ranges span seeds 1, 2, and 20261227.
 Monte Carlo variation is roughly +/-2-3 goals; the planning N = 258 goals remains
 conservative across the tested correlations.
 
+## Three-model power (full design)
+
+Synthetic simulation of the M = 3 crossed design, 10,000 simulations per cell, seed
+20261227 for power at N = 258, and seeds 1, 2, and 20261227 for the 80% goals search;
+effect = 0.08, discordance = 0.20, baseline other rate = 0.30, two-sided alpha = 0.05.
+Output of `python scripts/three_model_power.py`:
+
+| Pair correlation rho | Power at N = 258 | Realized effect | Realized discordance | Realized pair corr | Goals needed for 80% power |
+|---:|---:|---:|---:|---:|---:|
+| 0.0 | 0.999 | 0.0801 | 0.1998 | -0.0000 | 78-80 |
+| 0.5 | 0.950 | 0.0800 | 0.1997 | 0.4992 | 154-156 |
+| 0.8 | 0.882 | 0.0798 | 0.1995 | 0.8003 | 200-203 |
+
+N = 258 goals remains adequate across rho = 0, 0.5, and 0.8 for the simulated
+8-percentage-point effect; the largest simulated 80%-power search result is 203 goals
+at rho = 0.8. The pre-specified conservative planning size N = 258 is retained; do not
+reduce it without updating the preregistration.
+
+Three-model simulation assumptions:
+- Each goal has M = 3 author pairs, each with binary self and other outcomes from the same
+  marginal 2x2 table (discordance 0.20, effect 0.08, baseline other rate 0.30).
+- For M = 3, the "other" outcome is a single-binary proxy for the mean of the two
+  non-self evaluator outcomes. Averaging two exchangeable binary outcomes would reduce
+  other-outcome variance, so this proxy is a conservative approximation. Full 3 x 3
+  evaluator-level dependence has not been simulated and remains an assumption.
+- With probability rho all three author pairs within a goal share one base (self, other)
+  category; otherwise all three are drawn independently. This induces pairwise
+  correlation rho between author pair-level risk differences while preserving marginals.
+  The rho = 0.5 and 0.8 realized correlations above confirm this for the three-pair case.
+- Power uses the same goal-clustered paired risk-difference z-test: average the three
+  author pair differences within each goal, then divide the overall mean by the
+  between-goal standard error.
+
 ## Simulation assumptions
 
-- Each goal has two content pairs, each with binary self/other outcomes and marginal
-  discordance 0.20 and self-minus-other effect 0.08. This is the two-model pilot
-  simulation; the full design requires at least three models and three author histories
-  per goal, whose power has not yet been simulated.
-- Correlation between the two pairs is induced by copying the first pair's outcome
-  category with probability rho; otherwise the second pair is drawn independently.
-  This gives Pearson correlation rho between pair-level risk differences while
-  preserving the marginal 2x2 table.
-- Power uses a goal-clustered paired risk-difference z-test: average the two pair
+- Each goal has two content pairs in the two-model pilot simulation and three author
+  pairs in the three-model full-design simulation, each with binary self/other outcomes
+  and marginal discordance 0.20 and self-minus-other effect 0.08.
+- For two pairs, correlation is induced by copying the first pair's outcome category
+  with probability rho; otherwise the second pair is drawn independently. For three
+  pairs, with probability rho all three share one base category; otherwise all are
+  independent. Both constructions give pairwise Pearson correlation rho between
+  pair-level risk differences while preserving the marginal 2x2 table.
+- Power uses a goal-clustered paired risk-difference z-test: average the pair
   differences within each goal, then divide the overall mean by the between-goal
   standard error. This is the analytic counterpart to the goal-clustered bootstrap.
 - Null power is near the nominal two-sided alpha (simulation test checks it stays in

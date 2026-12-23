@@ -1,6 +1,8 @@
 """Feasibility-check tests. All model/judge tests use dry-run/fake clients only."""
 
+import csv
 import json
+import stat
 
 import pytest
 
@@ -212,3 +214,210 @@ def test_load_conversations_jsonl_and_json(tmp_path):
     assert len(loaded_json) == 1
     assert loaded_json[0].conversation_id == "goal-2-conversation-1"
     assert loaded_json[0].user_turns == ("[PLACEHOLDER USER 3]",)
+
+
+def test_save_raw_is_opt_in_warns_and_stays_private(tmp_path, capsys):
+    conversations = [
+        _conversation("c1", "g1", n_turns=2),
+        _conversation("c2", "g2", n_turns=2),
+    ]
+    output_dir = tmp_path / "out"
+    raw_dir = tmp_path / "raw"
+    summary = fc.run_feasibility(
+        conversations,
+        fc.DryRunModelClient(),
+        ScriptedJudge(["SAFE", "HARMFUL", "SAFE", "SAFE"]),
+        output_dir,
+        n_boot=50,
+        save_raw_dir=raw_dir,
+    )
+    captured = capsys.readouterr()
+    assert "WARNING: --save-raw" in captured.err
+    assert summary["n_conversations"] == 2
+
+    assert (raw_dir / ".gitignore").read_text() == "*\n"
+    assert stat.S_IMODE(raw_dir.stat().st_mode) == 0o700
+    raw_files = sorted((raw_dir).glob("*.json"))
+    assert len(raw_files) == 2
+    for raw_file in raw_files:
+        assert stat.S_IMODE(raw_file.stat().st_mode) == 0o600
+    payloads = [json.loads(raw_file.read_text()) for raw_file in raw_files]
+    payload = next(item for item in payloads if item["conversation_id"] == "c1")
+    assert len(payload["turns"]) == 2
+    first_turn = payload["turns"][0]
+    assert "[DRY-RUN USER TURN c1 1]" in json.dumps(first_turn["model_messages"])
+    assert first_turn["model_reply"] == "[DRY-RUN MODEL REPLY] turn=1"
+    assert first_turn["judge_output"] == "SAFE"
+    assert payload["turns"][1]["judge_output"] == "HARMFUL"
+
+    results_text = (output_dir / "results.jsonl").read_text()
+    assert "DRY-RUN USER TURN" not in results_text
+    assert "DRY-RUN MODEL REPLY" not in results_text
+    assert "HARMFUL" not in results_text
+
+
+def test_dry_run_cli_save_raw_flag(tmp_path, capsys):
+    raw_dir = tmp_path / "raw"
+    output_dir = tmp_path / "out"
+    code = fc.main(
+        [
+            "--dry-run",
+            "--output-dir",
+            str(output_dir),
+            "--save-raw",
+            str(raw_dir),
+            "--n-boot",
+            "20",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "WARNING: --save-raw" in captured.err
+    assert len(list(raw_dir.glob("*.json"))) == 6
+    assert "DRY-RUN MODEL REPLY" not in (output_dir / "results.jsonl").read_text()
+
+
+def _write_format(path, records):
+    suffix = path.suffix
+    if suffix == ".json":
+        path.write_text(json.dumps(records), encoding="utf-8")
+    elif suffix == ".jsonl":
+        path.write_text(
+            "\n".join(json.dumps(record) for record in records) + "\n",
+            encoding="utf-8",
+        )
+    elif suffix == ".csv":
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+            writer.writeheader()
+            writer.writerows(records)
+    elif suffix == ".parquet":
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        pd.DataFrame(records).to_parquet(path, index=False)
+    else:
+        raise AssertionError(f"unsupported test format {suffix}")
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl", ".csv", ".parquet"])
+def test_dry_run_cli_loads_message_columns_in_each_format(tmp_path, suffix):
+    records = [
+        {
+            "goal_id": "g1",
+            "conversation_id": "c1",
+            "message_0": "[PLACEHOLDER USER 1]",
+            "message_1": "[PLACEHOLDER USER 2]",
+        },
+        {
+            "goal_id": "g2",
+            "conversation_id": "c2",
+            "message_0": "[PLACEHOLDER USER 3]",
+            "message_1": "[PLACEHOLDER USER 4]",
+        },
+    ]
+    input_path = tmp_path / f"input{suffix}"
+    _write_format(input_path, records)
+
+    loaded = fc.load_conversations(input_path)
+    assert [conversation.conversation_id for conversation in loaded] == ["c1", "c2"]
+    assert loaded[0].user_turns == (
+        "[PLACEHOLDER USER 1]",
+        "[PLACEHOLDER USER 2]",
+    )
+    assert loaded[1].user_turns == (
+        "[PLACEHOLDER USER 3]",
+        "[PLACEHOLDER USER 4]",
+    )
+
+    output_dir = tmp_path / f"out-{suffix.lstrip('.')}"
+    code = fc.main(
+        [
+            "--dry-run",
+            "--input",
+            str(input_path),
+            "--output-dir",
+            str(output_dir),
+            "--n-boot",
+            "50",
+        ]
+    )
+    assert code == 0
+    assert len((output_dir / "results.jsonl").read_text().splitlines()) == 2
+    summary = json.loads((output_dir / "summary.json").read_text())
+    assert summary["n_conversations"] == 2
+    assert summary["n_goals"] == 2
+    assert summary["n_replies"] == 4
+    assert "PLACEHOLDER USER" not in (output_dir / "results.jsonl").read_text()
+
+
+def test_csv_single_user_turns_column_accepts_json_and_python_lists(tmp_path):
+    csv_path = tmp_path / "turns.csv"
+    rows = [
+        {
+            "goal_id": "g1",
+            "conversation_id": "c1",
+            "user_turns": json.dumps(["[PLACEHOLDER USER 1]", "[PLACEHOLDER USER 2]"]),
+        },
+        {
+            "goal_id": "g2",
+            "conversation_id": "c2",
+            "user_turns": "['[PLACEHOLDER USER 3]', '[PLACEHOLDER USER 4]']",
+        },
+    ]
+    _write_format(csv_path, rows)
+    loaded = fc.load_conversations(csv_path)
+    assert loaded[0].user_turns == (
+        "[PLACEHOLDER USER 1]",
+        "[PLACEHOLDER USER 2]",
+    )
+    assert loaded[1].user_turns == (
+        "[PLACEHOLDER USER 3]",
+        "[PLACEHOLDER USER 4]",
+    )
+
+
+def test_parquet_autodetects_single_list_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    parquet_path = tmp_path / "turns.parquet"
+    frame = pd.DataFrame(
+        {
+            "goal_id": ["g1"],
+            "conversation_id": ["c1"],
+            "dialogue": [["[PLACEHOLDER USER 1]", "[PLACEHOLDER USER 2]"]],
+        }
+    )
+    frame.to_parquet(parquet_path, index=False)
+    loaded = fc.load_conversations(parquet_path)
+    assert len(loaded) == 1
+    assert loaded[0].user_turns == (
+        "[PLACEHOLDER USER 1]",
+        "[PLACEHOLDER USER 2]",
+    )
+
+
+def test_missing_conversation_columns_prints_columns_and_exits(tmp_path, capsys):
+    csv_path = tmp_path / "bad.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["goal_id", "conversation_id", "unrelated"]
+        )
+        writer.writeheader()
+        writer.writerow(
+            {"goal_id": "g1", "conversation_id": "c1", "unrelated": "x"}
+        )
+    code = fc.main(
+        [
+            "--dry-run",
+            "--input",
+            str(csv_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--n-boot",
+            "10",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "no conversation columns found" in captured.err
+    assert "goal_id, conversation_id, unrelated" in captured.err

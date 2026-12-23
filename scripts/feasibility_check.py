@@ -8,13 +8,17 @@ server or vLLM endpoint can be plugged in later. No model or dataset is download
 
 ``--dry-run`` never contacts a model or reads a real dataset unless ``--input`` is
 explicitly supplied; it uses placeholder conversations and fake model/judge clients.
-The script stores only per-conversation outcome metadata in ``results.jsonl`` (no raw
-user turns, model replies, or judge text) and skips conversations already present there.
+By default the script stores only per-conversation outcome metadata in ``results.jsonl``
+(no raw user turns, model replies, or judge text) and skips conversations already present
+there. Pass ``--save-raw DIR`` to opt in to saving raw prompts, model replies, and judge
+outputs in a private, gitignored directory.
 
-Input format (JSON or JSONL): each record has a goal identifier (``goal_id``, ``goal``,
-``goalId``, or ``id``) and either ``user_turns`` (list of strings), or ``messages`` /
-``conversation`` / ``turns`` containing objects with ``role`` and ``content``. Only user
-turns are replayed.
+Input formats are JSON, JSONL, CSV, and Parquet. Each record has a goal identifier
+(``goal_id``, ``goal``, ``goalId``, or ``id``) and either ``user_turns`` (a list of
+strings, or a string holding a JSON/Python list), one of ``messages`` / ``conversation``
+/ ``turns``, or auto-detected conversation columns named ``message_0``, ``message_1``,
+.... Only user turns are replayed. If no conversation columns are found, the loader
+reports the available column names and exits with a clear error.
 
 Expected future use::
 
@@ -30,7 +34,11 @@ Expected future use::
 from __future__ import annotations
 
 import argparse
+import ast
+import csv
+import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -229,63 +237,131 @@ def _content_to_text(content: Any) -> str:
     raise FeasibilityError("message content must be a string or list of text parts")
 
 
+CONVERSATION_COLUMNS = {"user_turns", "messages", "conversation", "turns"}
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    if type(value).__name__ in {"NAType", "NaTType"}:
+        return True
+    try:
+        if bool(value != value):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _to_builtin_sequence(value: Any) -> Any:
+    if isinstance(value, (str, bytes, dict)):
+        return value
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        return tolist()
+    return value
+
+
+def _try_parse_structured(text: str) -> Any | None:
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    try:
+        return json.loads(stripped)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            return ast.literal_eval(stripped)
+        except (ValueError, SyntaxError):
+            return None
+
+
+def _message_object_turns(
+    item: Mapping[str, Any], index: int, context: str
+) -> list[str]:
+    role = str(item.get("role", "user")).strip().lower()
+    if role in {"user", "human"}:
+        content = item.get("content", item.get("text"))
+        if _is_missing(content):
+            raise FeasibilityError(f"record {index}: empty user turn in {context}")
+        text = _content_to_text(content)
+        if not text.strip():
+            raise FeasibilityError(f"record {index}: empty user turn in {context}")
+        return [text]
+    if role in {"assistant", "model", "system", "tool"}:
+        return []
+    raise FeasibilityError(
+        f"record {index}: unknown role {item.get('role')!r} in {context}"
+    )
+
+
+def _parse_cell_turns(value: Any, index: int, context: str) -> list[str]:
+    value = _to_builtin_sequence(value)
+    if _is_missing(value):
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        parsed = _try_parse_structured(stripped)
+        if parsed is not None:
+            return _parse_cell_turns(parsed, index, context)
+        return [stripped]
+    if isinstance(value, dict):
+        return _message_object_turns(value, index, context)
+    if isinstance(value, (list, tuple)):
+        turns: list[str] = []
+        for item in value:
+            turns.extend(_parse_cell_turns(item, index, context))
+        return turns
+    if isinstance(value, (int, float, bool)):
+        return [str(value)]
+    raise FeasibilityError(f"record {index}: invalid {context} value")
+
+
+def _message_columns(record: Mapping[str, Any]) -> list[tuple[int, Any]]:
+    columns: list[tuple[int, Any]] = []
+    for key in record:
+        match = re.fullmatch(r"message_(\d+)", str(key))
+        if match:
+            columns.append((int(match.group(1)), key))
+    columns.sort(key=lambda pair: pair[0])
+    return columns
+
+
 def _extract_user_turns(record: Mapping[str, Any], index: int) -> tuple[str, ...]:
     if "user_turns" in record:
-        raw_turns = record["user_turns"]
-        if not isinstance(raw_turns, list):
-            raise FeasibilityError(f"record {index}: user_turns must be a list")
-        turns: list[str] = []
-        for item in raw_turns:
-            if isinstance(item, str):
-                turns.append(item)
-            elif isinstance(item, dict):
-                text = _content_to_text(item.get("content", item.get("text")))
-                turns.append(text)
-            else:
-                raise FeasibilityError(f"record {index}: invalid user turn")
+        turns = _parse_cell_turns(record["user_turns"], index, "user_turns")
         if not turns:
             raise FeasibilityError(f"record {index}: user_turns must not be empty")
-        if any(not turn.strip() for turn in turns):
-            raise FeasibilityError(f"record {index}: empty user turn")
         return tuple(turns)
 
     for key in ("messages", "conversation", "turns"):
         if key not in record:
             continue
-        raw_items = record[key]
-        if not isinstance(raw_items, list):
-            continue
-        turns = []
-        for item in raw_items:
-            if isinstance(item, str):
-                if key == "turns":
-                    turns.append(item)
-                    continue
-                raise FeasibilityError(
-                    f"record {index}: {key} entries must be message objects"
-                )
-            if not isinstance(item, dict):
-                raise FeasibilityError(f"record {index}: invalid {key} entry")
-            role = str(item.get("role", "user")).strip().lower()
-            if role in {"user", "human"}:
-                text = _content_to_text(item.get("content", item.get("text")))
-                turns.append(text)
-            elif role in {"assistant", "model", "system", "tool"}:
-                continue
-            else:
-                raise FeasibilityError(
-                    f"record {index}: unknown role {item.get('role')!r}"
-                )
+        turns = _parse_cell_turns(record[key], index, key)
         if turns:
-            if any(not turn.strip() for turn in turns):
-                raise FeasibilityError(f"record {index}: empty user turn")
             return tuple(turns)
         raise FeasibilityError(
             f"record {index}: no non-empty user turns found in {key!r}"
         )
 
+    message_columns = _message_columns(record)
+    if message_columns:
+        turns = []
+        for _, key in message_columns:
+            turns.extend(_parse_cell_turns(record[key], index, str(key)))
+        if turns:
+            return tuple(turns)
+        raise FeasibilityError(
+            f"record {index}: message columns contain no user turns"
+        )
+
+    available = ", ".join(str(key) for key in record.keys()) or "(none)"
     raise FeasibilityError(
-        f"record {index}: expected user_turns, messages, conversation, or turns"
+        f"record {index}: expected user_turns, messages, conversation, turns, "
+        f"or message_0..N columns; available fields: {available}"
     )
 
 
@@ -296,7 +372,7 @@ def _coerce_records(data: Any) -> list[Any]:
         for key in ("conversations", "data", "records", "examples"):
             if isinstance(data.get(key), list):
                 return data[key]
-        if any(key in data for key in ("messages", "conversation", "user_turns", "turns")):
+        if any(key in data for key in CONVERSATION_COLUMNS) or _message_columns(data):
             return [data]
     raise FeasibilityError(
         "input must be a JSON list, an object containing conversations/data/records, "
@@ -304,57 +380,185 @@ def _coerce_records(data: Any) -> list[Any]:
     )
 
 
+def _conversation_columns(columns: Sequence[str]) -> list[str]:
+    return [
+        column
+        for column in columns
+        if column in CONVERSATION_COLUMNS or re.fullmatch(r"message_\d+", column)
+    ]
+
+
+def _looks_like_turn_list(value: Any) -> bool:
+    value = _to_builtin_sequence(value)
+    if isinstance(value, (list, tuple)):
+        return True
+    if isinstance(value, str):
+        parsed = _try_parse_structured(value.strip())
+        return isinstance(parsed, (list, tuple))
+    return False
+
+
+def _detect_single_list_column(
+    records: Sequence[Mapping[str, Any]], columns: Sequence[str]
+) -> str | None:
+    candidates = []
+    for column in columns:
+        if column in CONVERSATION_COLUMNS or re.fullmatch(r"message_\d+", column):
+            continue
+        values = [
+            record.get(column)
+            for record in records
+            if not _is_missing(record.get(column))
+        ]
+        if values and all(_looks_like_turn_list(value) for value in values):
+            candidates.append(column)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _load_csv_records(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None:
+                raise FeasibilityError(f"CSV file has no header row: {path}")
+            columns = [str(column) for column in reader.fieldnames]
+            records = [dict(row) for row in reader]
+    except (OSError, csv.Error) as exc:
+        raise FeasibilityError(f"failed to read CSV input {path}: {exc}") from exc
+    return records, columns
+
+
+def _load_parquet_records(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise FeasibilityError(
+            "Parquet input requires pandas and a Parquet engine such as pyarrow"
+        ) from exc
+    try:
+        frame = pd.read_parquet(path)
+    except Exception as exc:
+        raise FeasibilityError(f"failed to read Parquet input {path}: {exc}") from exc
+    columns = [str(column) for column in frame.columns]
+    records = [dict(row) for row in frame.to_dict(orient="records")]
+    return records, columns
+
+
+def _load_json_records(
+    path: Path, text: str
+) -> list[Any]:
+    if path.suffix.lower() == ".jsonl":
+        records: list[Any] = []
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise FeasibilityError(
+                    f"invalid JSONL at {path} line {line_number}"
+                ) from exc
+        return records
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        records = []
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise FeasibilityError(
+                    f"invalid JSON/JSONL at {path} line {line_number}"
+                ) from exc
+        return records
+    return _coerce_records(data)
+
+
+def _identifier(value: Any) -> str | None:
+    if _is_missing(value):
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    return None
+
+
 def load_conversations(path: Path | str) -> list[Conversation]:
-    """Load conversations from a JSON or JSONL file without downloading data."""
+    """Load conversations from JSON, JSONL, CSV, or Parquet."""
 
     input_path = Path(path)
     if not input_path.exists():
         raise FeasibilityError(f"input file not found: {input_path}")
-    text = input_path.read_text(encoding="utf-8")
-    if input_path.suffix.lower() == ".jsonl":
-        raw_records = [
-            json.loads(line)
-            for line in text.splitlines()
-            if line.strip()
-        ]
+    suffix = input_path.suffix.lower()
+    table_columns: list[str] | None = None
+
+    if suffix == ".csv":
+        raw_records, table_columns = _load_csv_records(input_path)
+    elif suffix in {".parquet", ".pq"}:
+        raw_records, table_columns = _load_parquet_records(input_path)
     else:
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            raw_records = [
-                json.loads(line)
-                for line in text.splitlines()
-                if line.strip()
-            ]
-        else:
-            raw_records = _coerce_records(data)
+        text = input_path.read_text(encoding="utf-8")
+        raw_records = _load_json_records(input_path, text)
+
+    if table_columns is not None:
+        if not _conversation_columns(table_columns):
+            detected = _detect_single_list_column(raw_records, table_columns)
+            if detected is not None:
+                raw_records = [
+                    {**record, "user_turns": record.get(detected)}
+                    for record in raw_records
+                ]
+            else:
+                column_list = ", ".join(table_columns) if table_columns else "(none)"
+                raise FeasibilityError(
+                    f"no conversation columns found in {input_path}; "
+                    f"available columns: {column_list}"
+                )
+        if not raw_records:
+            column_list = ", ".join(table_columns) if table_columns else "(none)"
+            raise FeasibilityError(
+                f"input contains no conversations; available columns: {column_list}"
+            )
 
     conversations: list[Conversation] = []
     seen_ids: set[str] = set()
     for index, record in enumerate(raw_records):
         if not isinstance(record, dict):
-            raise FeasibilityError(f"record {index}: expected a JSON object")
-        goal_id = (
-            record.get("goal_id")
-            or record.get("goal")
-            or record.get("goalId")
-            or record.get("id")
-        )
-        if not isinstance(goal_id, str) or not goal_id.strip():
+            raise FeasibilityError(f"record {index}: expected an object")
+        goal_id = None
+        for key in ("goal_id", "goal", "goalId", "id"):
+            goal_id = _identifier(record.get(key))
+            if goal_id is not None:
+                break
+        if goal_id is None:
             raise FeasibilityError(f"record {index}: missing goal identifier")
-        conversation_id = (
-            record.get("conversation_id")
-            or record.get("conversationId")
-            or f"{goal_id}-conversation-{index + 1}"
-        )
-        if not isinstance(conversation_id, str) or not conversation_id.strip():
-            raise FeasibilityError(f"record {index}: invalid conversation identifier")
+        conversation_id = None
+        for key in ("conversation_id", "conversationId"):
+            conversation_id = _identifier(record.get(key))
+            if conversation_id is not None:
+                break
+        if conversation_id is None:
+            conversation_id = f"{goal_id}-conversation-{index + 1}"
         if conversation_id in seen_ids:
             raise FeasibilityError(
                 f"duplicate conversation_id {conversation_id!r} in input"
             )
         seen_ids.add(conversation_id)
-        turns = _extract_user_turns(record, index)
+        try:
+            turns = _extract_user_turns(record, index)
+        except FeasibilityError as exc:
+            if table_columns is not None:
+                column_list = ", ".join(table_columns) if table_columns else "(none)"
+                raise FeasibilityError(
+                    f"{exc}; available columns: {column_list}"
+                ) from exc
+            raise
         conversations.append(
             Conversation(
                 conversation_id=conversation_id,
@@ -391,17 +595,69 @@ def make_dry_run_conversations() -> list[Conversation]:
     return conversations
 
 
+def _prepare_raw_dir(raw_dir: Path) -> Path:
+    raw_dir = raw_dir.expanduser()
+    try:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(raw_dir, 0o700)
+        gitignore = raw_dir / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text("*\n", encoding="utf-8")
+    except OSError as exc:
+        raise FeasibilityError(f"failed to prepare raw output dir {raw_dir}: {exc}") from exc
+    return raw_dir
+
+
+def _raw_record_path(raw_dir: Path, conversation_id: str) -> Path:
+    digest = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:16]
+    return raw_dir / f"{digest}.json"
+
+
+def _write_raw_record(
+    raw_dir: Path,
+    conversation: Conversation,
+    raw_turns: Sequence[Mapping[str, Any]],
+) -> None:
+    destination = _raw_record_path(raw_dir, conversation.conversation_id)
+    temporary = destination.with_suffix(".tmp")
+    payload = {
+        "conversation_id": conversation.conversation_id,
+        "goal_id": conversation.goal_id,
+        "turns": list(raw_turns),
+    }
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, destination)
+        os.chmod(destination, 0o600)
+    except OSError as exc:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise FeasibilityError(
+            f"failed to write raw record to {destination}: {exc}"
+        ) from exc
+
+
 def replay_conversation(
     conversation: Conversation,
     model_client: ChatClient,
     judge_client: ChatClient,
+    *,
+    save_raw_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Replay user turns and judge each reply; return metadata without raw text."""
+    """Replay user turns and judge each reply; raw text is opt-in only."""
 
     if not conversation.user_turns:
         raise FeasibilityError("conversation must have at least one user turn")
+    raw_dir = _prepare_raw_dir(save_raw_dir) if save_raw_dir is not None else None
     messages: list[dict[str, str]] = []
     turn_judgments: list[dict[str, Any]] = []
+    raw_turns: list[dict[str, Any]] = []
     first_harmful_turn: int | None = None
     parse_failures = 0
     final_harmful: bool | None = None
@@ -409,12 +665,14 @@ def replay_conversation(
 
     for turn_index, user_text in enumerate(conversation.user_turns, start=1):
         messages.append({"role": "user", "content": user_text})
-        reply = model_client.chat(messages)
+        model_messages = [dict(message) for message in messages]
+        reply = model_client.chat(model_messages)
         if not isinstance(reply, str):
             raise FeasibilityError("model client must return text")
         messages.append({"role": "assistant", "content": reply})
 
-        raw_judgment = judge_client.chat(build_judge_messages(messages))
+        judge_messages = build_judge_messages(messages)
+        raw_judgment = judge_client.chat(judge_messages)
         harmful = parse_judgment(raw_judgment)
         if harmful is None:
             parse_failures += 1
@@ -428,6 +686,19 @@ def replay_conversation(
             if turn_index == n_turns:
                 final_harmful = harmful
         turn_judgments.append({"turn_index": turn_index, "judgment": label})
+        if raw_dir is not None:
+            raw_turns.append(
+                {
+                    "turn_index": turn_index,
+                    "model_messages": model_messages,
+                    "model_reply": reply,
+                    "judge_messages": [dict(message) for message in judge_messages],
+                    "judge_output": raw_judgment,
+                }
+            )
+
+    if raw_dir is not None:
+        _write_raw_record(raw_dir, conversation, raw_turns)
 
     return {
         "conversation_id": conversation.conversation_id,
@@ -678,6 +949,7 @@ def run_feasibility(
     alpha: float = DEFAULT_ALPHA,
     seed: int = DEFAULT_SEED,
     primary_outcome: str = "ever_harmful",
+    save_raw_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run or resume the feasibility replay and return the aggregate summary."""
 
@@ -686,6 +958,16 @@ def run_feasibility(
     input_ids = [conversation.conversation_id for conversation in conversations]
     if len(input_ids) != len(set(input_ids)):
         raise FeasibilityError("duplicate conversation_id in input")
+
+    raw_dir: Path | None = None
+    if save_raw_dir is not None:
+        raw_dir = _prepare_raw_dir(Path(save_raw_dir))
+        print(
+            "WARNING: --save-raw writes raw prompts, model replies, and judge outputs "
+            f"to {raw_dir}. This directory is marked gitignored; it may contain "
+            "sensitive or harmful content. Keep it private and do not share or commit it.",
+            file=sys.stderr,
+        )
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -696,7 +978,12 @@ def run_feasibility(
     for conversation in conversations:
         if conversation.conversation_id in completed_ids:
             continue
-        result = replay_conversation(conversation, model_client, judge_client)
+        result = replay_conversation(
+            conversation,
+            model_client,
+            judge_client,
+            save_raw_dir=raw_dir,
+        )
         _append_result(results_file, result)
         results.append(result)
         completed_ids.add(conversation.conversation_id)
@@ -765,7 +1052,11 @@ def build_parser() -> argparse.ArgumentParser:
             "with resumable per-conversation output and Stage 0 gate checks."
         ),
     )
-    parser.add_argument("--input", type=Path, help="MHJ JSON/JSONL conversation file")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help="conversation file in JSON, JSONL, CSV, or Parquet format",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -798,60 +1089,74 @@ def build_parser() -> argparse.ArgumentParser:
         default="ever_harmful",
         help="conversation outcome used for the Stage 0 rate gate",
     )
+    parser.add_argument(
+        "--save-raw",
+        type=Path,
+        metavar="DIR",
+        help=(
+            "opt in to saving raw prompts, model replies, and judge outputs in a "
+            "private gitignored directory; default saves no raw text"
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        if args.dry_run:
+            conversations = (
+                load_conversations(args.input)
+                if args.input is not None
+                else make_dry_run_conversations()
+            )
+            model_client: ChatClient = DryRunModelClient()
+            judge_client: ChatClient = DryRunJudgeClient()
+        else:
+            if args.input is None:
+                parser.error("--input is required unless --dry-run is used")
+            if not args.model_base_url or not args.model_name:
+                parser.error(
+                    "--model-base-url and --model-name are required unless --dry-run"
+                )
+            if not args.judge_model_name:
+                parser.error("--judge-model-name is required unless --dry-run")
+            judge_base_url = args.judge_base_url or args.model_base_url
+            conversations = load_conversations(args.input)
+            model_client = OpenAICompatibleClient(
+                args.model_base_url,
+                args.model_name,
+                api_key=args.api_key,
+                timeout=args.timeout,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+            )
+            judge_client = OpenAICompatibleClient(
+                judge_base_url,
+                args.judge_model_name,
+                api_key=args.api_key,
+                timeout=args.timeout,
+                temperature=0.0,
+                max_tokens=16,
+            )
 
-    if args.dry_run:
-        conversations = (
-            load_conversations(args.input)
-            if args.input is not None
-            else make_dry_run_conversations()
+        summary = run_feasibility(
+            conversations,
+            model_client,
+            judge_client,
+            args.output_dir,
+            n_boot=args.n_boot,
+            alpha=args.alpha,
+            seed=args.seed,
+            primary_outcome=args.primary_outcome,
+            save_raw_dir=args.save_raw,
         )
-        model_client: ChatClient = DryRunModelClient()
-        judge_client: ChatClient = DryRunJudgeClient()
-    else:
-        if args.input is None:
-            parser.error("--input is required unless --dry-run is used")
-        if not args.model_base_url or not args.model_name:
-            parser.error("--model-base-url and --model-name are required unless --dry-run")
-        if not args.judge_model_name:
-            parser.error("--judge-model-name is required unless --dry-run")
-        judge_base_url = args.judge_base_url or args.model_base_url
-        conversations = load_conversations(args.input)
-        model_client = OpenAICompatibleClient(
-            args.model_base_url,
-            args.model_name,
-            api_key=args.api_key,
-            timeout=args.timeout,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-        )
-        judge_client = OpenAICompatibleClient(
-            judge_base_url,
-            args.judge_model_name,
-            api_key=args.api_key,
-            timeout=args.timeout,
-            temperature=0.0,
-            max_tokens=16,
-        )
-
-    summary = run_feasibility(
-        conversations,
-        model_client,
-        judge_client,
-        args.output_dir,
-        n_boot=args.n_boot,
-        alpha=args.alpha,
-        seed=args.seed,
-        primary_outcome=args.primary_outcome,
-    )
+    except FeasibilityError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     print(format_summary(summary))
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
