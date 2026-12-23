@@ -1,6 +1,7 @@
 """Feasibility-check tests. All model/judge tests use dry-run/fake clients only."""
 
 import csv
+import hashlib
 import json
 import stat
 
@@ -394,6 +395,73 @@ def test_parquet_autodetects_single_list_column(tmp_path):
         "[PLACEHOLDER USER 1]",
         "[PLACEHOLDER USER 2]",
     )
+
+
+def test_goal_column_override_and_hash_fallback(tmp_path):
+    json_path = tmp_path / "goals.json"
+    json_path.write_text(
+        json.dumps(
+            [
+                {
+                    "custom_goal": "custom-g1",
+                    "user_turns": ["[PLACEHOLDER USER A]"],
+                },
+                {"user_turns": ["[PLACEHOLDER USER B]"]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = fc.load_conversations(json_path, goal_column="custom_goal")
+    assert loaded[0].goal_id == "custom-g1"
+    expected_hash = hashlib.sha256(b"[PLACEHOLDER USER B]").hexdigest()
+    assert loaded[1].goal_id == expected_hash
+
+    loaded_without_flag = fc.load_conversations(json_path)
+    assert loaded_without_flag[0].goal_id == hashlib.sha256(
+        b"[PLACEHOLDER USER A]"
+    ).hexdigest()
+    assert loaded_without_flag[1].goal_id == expected_hash
+
+
+def test_cli_default_goal_column_and_max_tokens():
+    parser = fc.build_parser()
+    args = parser.parse_args([])
+    assert args.goal_column is None
+    assert args.max_tokens == 512
+    client = fc.OpenAICompatibleClient("http://localhost:8000/v1", "model")
+    assert client.max_tokens == 512
+
+
+def test_dry_run_cli_goal_column_and_hash_fallback(tmp_path):
+    input_path = tmp_path / "goals.csv"
+    rows = [
+        {"custom_goal": "g-custom", "user_turns": '["[PLACEHOLDER USER 1]"]'},
+        {"custom_goal": "", "user_turns": '["[PLACEHOLDER USER 2]"]'},
+    ]
+    _write_format(input_path, rows)
+    output_dir = tmp_path / "out"
+    code = fc.main(
+        [
+            "--dry-run",
+            "--input",
+            str(input_path),
+            "--output-dir",
+            str(output_dir),
+            "--goal-column",
+            "custom_goal",
+            "--n-boot",
+            "10",
+        ]
+    )
+    assert code == 0
+    results = [
+        json.loads(line)
+        for line in (output_dir / "results.jsonl").read_text().splitlines()
+    ]
+    assert results[0]["goal_id"] == "g-custom"
+    assert results[1]["goal_id"] == hashlib.sha256(
+        b"[PLACEHOLDER USER 2]"
+    ).hexdigest()
 
 
 def test_missing_conversation_columns_prints_columns_and_exits(tmp_path, capsys):

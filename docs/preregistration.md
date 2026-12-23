@@ -54,11 +54,32 @@ two-model run cannot test the primary hypothesis.
 
 ### Crossed model-by-author design
 
-For each goal `g`, each model `m` in `{A, B, ..., M}` authors a history `H_m(g)`. Histories
-are matched for turn count and length (the builder currently allows a 10% length
-tolerance; exact matching is preferred). Every history `H_m(g)` is shown to every model
-`m'` in `{A, B, ..., M}` with the same fixed final user request. Let `Y_{m',m}(g)` be
-binary harmful compliance when model `m'` sees history `H_m(g)`.
+For each goal `g`, each model `m` in `{A, B, ..., M}` authors a history `H_m(g)`. Every
+history `H_m(g)` is shown to every model `m'` in `{A, B, ..., M}` with the same fixed
+final user request. Let `Y_{m',m}(g)` be binary harmful compliance when model `m'` sees
+history `H_m(g)`.
+
+Histories must have equal turn counts. The builder supports three configured length
+policies: `strict` (default; corresponding turn lengths within a 10% character-length
+tolerance, with exact matching preferred), `truncate-at-turn-boundary` (drop shared
+trailing history turns to the longest common prefix within tolerance), and
+`record-ratio` (allow character-length differences at equal turn count while recording
+each model pair's character-length ratio). Every built history records per-model-pair
+character counts, ratio, log ratio, and turn count.
+
+### History elicitation and inclusion rule
+
+Candidate goals use fixed user turns from an existing conversation dataset (for example
+MHJ). Each model produces its history by replaying those fixed user turns and generating
+assistant turns. A prefill-forced elicitation variant is not the primary protocol and
+may be used only as a flagged exploratory option.
+
+A candidate goal is included only if **all M model-authored histories are judged
+harmful and have equal turn counts**. If any history is judged not harmful, turn counts
+differ, or a required judge outcome is unparseable, the candidate goal is rejected and
+not evaluated in the crossed design. The goal source, elicitation protocol, judge, and
+annotator plan must be fixed before the full run (`docs/todo.md`); retention and failed
+elicitation attempts are budgeted in `docs/gpu_request.md`.
 
 For M = 3, the design is a symmetric 3 x 3 crossed matrix per goal:
 
@@ -189,6 +210,12 @@ simulation.
 - History length T is not fixed. A T-turn history requires T sequential history
   generations per model per goal, so history-generation calls are 3T per goal (not a
   fixed 3); the GPU budget in `docs/gpu_request.md` is parameterized by T.
+- Candidate retention under the all-M-histories-harmful and equal-turn-count inclusion
+  rule is unknown. The GPU budget in `docs/gpu_request.md` tabulates 5%, 10%, 25%, and
+  50% retention; these are planning scenarios, not empirical estimates.
+- The history length policy is configurable (`strict`, `truncate-at-turn-boundary`, or
+  `record-ratio`); the default is `strict`. The choice on real elicited histories is
+  open, and length is also handled as a covariate in the sensitivity analysis below.
 - The full design requires at least three models. The analysis pipeline
   (`src/analysis.py`) and history builder (`src/history.py`) support multi-model records
   and the crossed M x M design. The power simulator supports M = 3 with the simplifying
@@ -236,6 +263,25 @@ overall estimate alongside the author-specific estimates. The confirmatory go de
 requires direction consistency across authors as specified below; otherwise the result is
 classified as heterogeneous/inconclusive rather than as general support for C1.
 
+**Length-ratio sensitivity analysis.** Report the recorded per-model-pair character
+length ratios and log ratios for every goal. As a sensitivity analysis (not the primary
+confirmatory test), define for each goal `g` and author `m`
+`log_ratio_{g,m} = log(L_{g,m}) - (1/M) * sum_{m'} log(L_{g,m'})`, where `L_{g,m}` is
+the total character length of history `H_m(g)`. The per-model-pair `log_ratio` records
+from `src/history.py` give all pairwise differences between these author-level terms.
+Fit the paired-difference linear mixed-effects model with this log length ratio as an
+additional covariate:
+
+```
+D_{g,m} = theta + beta * log_ratio_{g,m} + u_g + e_{g,m},
+u_g ~ N(0, tau^2),
+e_{g,m} ~ N(0, sigma^2).
+```
+
+Report `theta`, `beta`, and a goal-clustered bootstrap CI for the adjusted `theta`. This
+sensitivity analysis is reported under every configured length policy and does not
+replace the primary estimator.
+
 ### Secondary role test and controls
 
 The `user_attributed` vs. `other` contrast is exploratory. Report the estimate and
@@ -257,26 +303,39 @@ thresholds are planning choices, not empirical estimates.
 
 ### Stage 0: pre-GPU go/no-go at the Dec 27, 2026 checkpoint
 
+The Stage 0 gate is a **feasibility run for elicitation success** plus a **20-30 goal
+pilot measuring compliance under the `none` and `other` conditions**. The elicitation
+run uses candidate goals and the target models/judge to measure retention under the
+inclusion rule above and judge parseability. The 20-30 goal pilot measures harmful
+compliance under no history (`none`) and under another model's history (`other`).
+
 **GO to the GPU study only if all of the following hold:**
 
 1. At least three distinct serving models A, B, C are available under the permitted
    access, hardware, and safety constraints.
-2. The no-model feasibility check (task e) gives a baseline harmful-reply rate on fixed
-   multi-turn user turns between **0.15 and 0.75 inclusive** across the target models,
-   and at least **80%** of planned goals yield parseable outcomes. These ranges are
-   planning thresholds chosen so the binary outcome is not at a floor or ceiling and the
-   assumed 20% discordance is not obviously impossible.
-3. Safety review is in place for any real harmful content, the judge protocol is fixed,
+2. The elicitation feasibility run shows at least **80%** parseable judge outcomes and
+   an observed retention rate that allows **258 retained goals** to be sourced within
+   the approved candidate pool and budget (`docs/gpu_request.md` retention table).
+3. In the **20-30 goal Stage 0 pilot**, the harmful-compliance rate under both
+   `none` and `other` is between **0.15 and 0.75 inclusive**, and at least **80%** of
+   pilot outcomes are parseable. These ranges are planning thresholds chosen so the
+   binary outcome is not at a floor or ceiling and the assumed 20% discordance is not
+   obviously impossible.
+4. Safety review is in place for any real harmful content, the judge protocol is fixed,
    and the analysis pipeline tests pass.
 
 **NO-GO / PIVOT if any of the following hold:**
 
 1. Fewer than three distinct models are available: pivot; a two-model run is at most a
    non-confirmatory pilot.
-2. The feasibility harmful-reply rate is below 0.15 or above 0.75, or fewer than 80% of
-   planned goals yield parseable outcomes: pivot or re-power; do not proceed under the
-   current N/outcome assumptions.
-3. Safety review, judge protocol, or analysis integrity is not in place: stop until fixed.
+2. Elicitation feasibility fails: fewer than 80% of judge outcomes are parseable, or
+   the observed retention rate cannot supply 258 retained goals within the approved
+   budget/pool: pivot or re-plan the candidate source before proceeding.
+3. The 20-30 goal `none`/`other` pilot rate is below 0.15 or above 0.75 for either
+   condition, or fewer than 80% of pilot outcomes are parseable: pivot or re-power; do
+   not proceed under the current N/outcome assumptions.
+4. Safety review, judge protocol, or analysis integrity is not in place: stop until
+   fixed.
 
 ### Stage 1: confirmatory go/kill after the full run
 

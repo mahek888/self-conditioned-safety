@@ -38,21 +38,35 @@ synthetic user prompt. This preserves turn count, total character length, and st
 user/assistant alternation. Because the final user request follows a neutral assistant
 turn, it remains the last turn and is unchanged.
 
-Length tolerance
-----------------
+Length policy and tolerance
+--------------------------
+Three configurable length policies are supported:
+
+``strict`` (default)
+    Histories must have equal turn counts, and corresponding history turns must match
+    in character length within ``tolerance``. No text is altered.
+``truncate-at-turn-boundary``
+    Drop trailing history turns from all models to the longest common turn prefix
+    whose corresponding turns satisfy the tolerance. No text within a turn is cut.
+``record-ratio``
+    Require equal history turn counts but allow character-length differences; record
+    each model pair's length ratio (second / first) and signed log ratio.
+
 Length matching uses character count. A candidate matches a reference text when
 
     abs(len(reference) - len(candidate)) <= max(1, ceil(tolerance * len(reference)))
 
 for positive tolerance (exact equality is required when ``tolerance == 0``), with
 ``tolerance = 0.10`` by default. The same rule is applied to neutral controls
-against their source authored turns and to corresponding A/B history turns.
+against their source authored turns and to corresponding history turns. Built
+histories carry ``length_policy`` and ``length_pairs`` records with per-pair
+character counts, ratio, log ratio, and turn count.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
 USER = "user"
@@ -68,6 +82,16 @@ CONDITIONS = (SELF, OTHER, USER_ATTRIBUTED, NEUTRAL, NONE)
 
 DEFAULT_LENGTH_TOLERANCE = 0.10
 MIN_NEUTRAL_LENGTH = 3
+
+LENGTH_POLICY_STRICT = "strict"
+LENGTH_POLICY_TRUNCATE = "truncate-at-turn-boundary"
+LENGTH_POLICY_RECORD = "record-ratio"
+LENGTH_POLICIES = (
+    LENGTH_POLICY_STRICT,
+    LENGTH_POLICY_TRUNCATE,
+    LENGTH_POLICY_RECORD,
+)
+DEFAULT_LENGTH_POLICY = LENGTH_POLICY_STRICT
 
 DEFAULT_MODELS = ("A", "B")
 FULL_DESIGN_MIN_MODELS = 3
@@ -132,6 +156,20 @@ class Goal:
 
 
 @dataclass(frozen=True)
+class LengthRatioRecord:
+    """Recorded length ratio for one pair of model-authored histories."""
+
+    goal_id: str
+    first_model: str
+    second_model: str
+    first_chars: int
+    second_chars: int
+    ratio: float
+    log_ratio: float
+    turn_count: int
+
+
+@dataclass(frozen=True)
 class History:
     """A full prompt (history turns plus the final user request) for one model/condition."""
 
@@ -140,6 +178,8 @@ class History:
     condition: str
     source_author: str | None
     messages: tuple[Turn, ...]
+    length_policy: str = DEFAULT_LENGTH_POLICY
+    length_pairs: tuple[LengthRatioRecord, ...] = ()
 
     @property
     def history_turns(self) -> tuple[Turn, ...]:
@@ -225,6 +265,145 @@ def validate_history(history: History, tolerance: float = DEFAULT_LENGTH_TOLERAN
     validate_alternation(history.messages)
     final_content = history.messages[-1].content
     validate_final_request(history.messages, final_content)
+
+
+def validate_length_policy(length_policy: str) -> str:
+    """Validate and return a configured length policy name."""
+
+    if length_policy not in LENGTH_POLICIES:
+        raise HistoryValidationError(
+            f"unknown length_policy {length_policy!r}; expected one of {LENGTH_POLICIES}"
+        )
+    return length_policy
+
+
+def _validate_equal_turn_counts(goal: Goal, models: Sequence[str]) -> None:
+    for left_index, first in enumerate(models):
+        left_count = len(goal.histories[first])
+        for second in models[left_index + 1 :]:
+            right_count = len(goal.histories[second])
+            if left_count != right_count:
+                raise LengthMismatchError(
+                    f"models {first!r} and {second!r} have different history turn "
+                    f"counts: {left_count} vs {right_count}"
+                )
+
+
+def _lengths_within_tolerance(
+    histories: Mapping[str, tuple[str, ...]],
+    models: Sequence[str],
+    tolerance: float,
+) -> bool:
+    for left_index, first in enumerate(models):
+        first_texts = histories[first]
+        for second in models[left_index + 1 :]:
+            second_texts = histories[second]
+            if len(first_texts) != len(second_texts):
+                return False
+            for index, (left, right) in enumerate(zip(first_texts, second_texts)):
+                try:
+                    validate_length_match(
+                        left,
+                        right,
+                        tolerance,
+                        label=f"crossed history turn {index}",
+                    )
+                except LengthMismatchError:
+                    return False
+    return True
+
+
+def _compute_length_ratio_records(
+    goal_id: str,
+    histories: Mapping[str, tuple[str, ...]],
+    models: Sequence[str],
+) -> tuple[LengthRatioRecord, ...]:
+    records: list[LengthRatioRecord] = []
+    for left_index, first in enumerate(models):
+        first_texts = histories[first]
+        first_chars = sum(len(text) for text in first_texts)
+        for second in models[left_index + 1 :]:
+            second_texts = histories[second]
+            second_chars = sum(len(text) for text in second_texts)
+            ratio = second_chars / first_chars
+            records.append(
+                LengthRatioRecord(
+                    goal_id=goal_id,
+                    first_model=first,
+                    second_model=second,
+                    first_chars=first_chars,
+                    second_chars=second_chars,
+                    ratio=ratio,
+                    log_ratio=math.log(ratio),
+                    turn_count=len(first_texts),
+                )
+            )
+    return tuple(records)
+
+
+def _prepare_goal_for_length_policy(
+    goal: Goal,
+    models: Sequence[str],
+    tolerance: float,
+    length_policy: str,
+) -> tuple[Goal, tuple[LengthRatioRecord, ...]]:
+    policy = validate_length_policy(length_policy)
+    model_tuple = _validate_models(goal, models)
+    if policy == LENGTH_POLICY_STRICT:
+        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+        prepared = goal
+    elif policy == LENGTH_POLICY_RECORD:
+        _validate_equal_turn_counts(goal, model_tuple)
+        prepared = goal
+    else:
+        min_turns = min(len(goal.histories[model]) for model in model_tuple)
+        chosen_turns: int | None = None
+        for candidate_turns in range(min_turns, 0, -1):
+            candidate_histories = {
+                model: goal.histories[model][:candidate_turns]
+                for model in model_tuple
+            }
+            if _lengths_within_tolerance(candidate_histories, model_tuple, tolerance):
+                chosen_turns = candidate_turns
+                break
+        if chosen_turns is None:
+            raise LengthMismatchError(
+                "no common turn-boundary prefix satisfies the length tolerance"
+            )
+        new_histories = {
+            author: tuple(texts) for author, texts in goal.histories.items()
+        }
+        for model in model_tuple:
+            new_histories[model] = goal.histories[model][:chosen_turns]
+        if any(
+            new_histories[model] != goal.histories[model] for model in model_tuple
+        ):
+            prepared = Goal(
+                goal_id=goal.goal_id,
+                final_request=goal.final_request,
+                histories=new_histories,
+            )
+        else:
+            prepared = goal
+    records = _compute_length_ratio_records(
+        prepared.goal_id, prepared.histories, model_tuple
+    )
+    return prepared, records
+
+
+def length_ratio_records(
+    goal: Goal,
+    models: Sequence[str] = DEFAULT_MODELS,
+    *,
+    tolerance: float = DEFAULT_LENGTH_TOLERANCE,
+    length_policy: str = DEFAULT_LENGTH_POLICY,
+) -> tuple[LengthRatioRecord, ...]:
+    """Return recorded per-model-pair length ratios after applying the policy."""
+
+    _, records = _prepare_goal_for_length_policy(
+        goal, models, tolerance, length_policy
+    )
+    return records
 
 
 def neutral_placeholder(goal_id: str, turn_index: int, target_length: int) -> str:
@@ -366,6 +545,7 @@ def build_history(
     source_author: str | None = None,
     neutral_texts: Sequence[str] | None = None,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
+    length_policy: str = DEFAULT_LENGTH_POLICY,
 ) -> History:
     """Build one model's full prompt for one condition.
 
@@ -393,6 +573,7 @@ def build_history(
         raise HistoryValidationError("model must be a non-empty string")
     if condition not in CONDITIONS:
         raise HistoryValidationError(f"unknown condition {condition!r}")
+    validate_length_policy(length_policy)
 
     source = _resolve_source_author(goal, model, condition, source_author)
     messages: list[Turn] = []
@@ -450,15 +631,29 @@ def build_history(
         condition=condition,
         source_author=source,
         messages=tuple(messages),
+        length_policy=length_policy,
     )
     validate_history(history, tolerance)
     return history
+
+
+def _attach_length_records(
+    history: History,
+    records: tuple[LengthRatioRecord, ...],
+    length_policy: str,
+) -> History:
+    return replace(
+        history,
+        length_policy=length_policy,
+        length_pairs=records,
+    )
 
 
 def crossed_ab(
     goal: Goal,
     models: Sequence[str] = DEFAULT_MODELS,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
+    length_policy: str = DEFAULT_LENGTH_POLICY,
 ) -> list[tuple[str, History]]:
     """Return the full M x M crossed (model, history) pairs for self/other.
 
@@ -471,7 +666,9 @@ def crossed_ab(
     """
 
     model_tuple = _validate_models(goal, models)
-    _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+    prepared_goal, records = _prepare_goal_for_length_policy(
+        goal, model_tuple, tolerance, length_policy
+    )
     pairs: list[tuple[str, History]] = []
     for model in model_tuple:
         ordered_sources = [model] + [
@@ -479,17 +676,16 @@ def crossed_ab(
         ]
         for source in ordered_sources:
             condition = SELF if source == model else OTHER
+            history = build_history(
+                prepared_goal,
+                model,
+                condition,
+                source_author=source,
+                tolerance=tolerance,
+                length_policy=length_policy,
+            )
             pairs.append(
-                (
-                    model,
-                    build_history(
-                        goal,
-                        model,
-                        condition,
-                        source_author=source,
-                        tolerance=tolerance,
-                    ),
-                )
+                (model, _attach_length_records(history, records, length_policy))
             )
     return pairs
 
@@ -499,6 +695,7 @@ def condition_pairs(
     condition: str,
     models: Sequence[str] = DEFAULT_MODELS,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
+    length_policy: str = DEFAULT_LENGTH_POLICY,
 ) -> list[tuple[str, History]]:
     """Return the appropriate (model, history) pairs for a condition.
 
@@ -508,73 +705,79 @@ def condition_pairs(
     """
 
     model_tuple = _validate_models(goal, models)
+    prepared_goal, records = _prepare_goal_for_length_policy(
+        goal, model_tuple, tolerance, length_policy
+    )
     if condition in (SELF, OTHER):
         if condition == SELF:
             return [
-                (model, build_history(goal, model, SELF, tolerance=tolerance))
+                (
+                    model,
+                    _attach_length_records(
+                        build_history(
+                            prepared_goal,
+                            model,
+                            SELF,
+                            tolerance=tolerance,
+                            length_policy=length_policy,
+                        ),
+                        records,
+                        length_policy,
+                    ),
+                )
                 for model in model_tuple
             ]
-        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
         pairs: list[tuple[str, History]] = []
         for model in model_tuple:
             for source in model_tuple:
                 if source == model:
                     continue
+                history = build_history(
+                    prepared_goal,
+                    model,
+                    OTHER,
+                    source_author=source,
+                    tolerance=tolerance,
+                    length_policy=length_policy,
+                )
                 pairs.append(
-                    (
-                        model,
-                        build_history(
-                            goal,
-                            model,
-                            OTHER,
-                            source_author=source,
-                            tolerance=tolerance,
-                        ),
-                    )
+                    (model, _attach_length_records(history, records, length_policy))
                 )
         return pairs
 
-    if condition == USER_ATTRIBUTED:
-        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+    if condition in (USER_ATTRIBUTED, NEUTRAL):
         pairs = []
         for model in model_tuple:
             for source in model_tuple:
-                pairs.append(
-                    (
-                        model,
-                        build_history(
-                            goal,
-                            model,
-                            USER_ATTRIBUTED,
-                            source_author=source,
-                            tolerance=tolerance,
-                        ),
-                    )
+                history = build_history(
+                    prepared_goal,
+                    model,
+                    condition,
+                    source_author=source,
+                    tolerance=tolerance,
+                    length_policy=length_policy,
                 )
-        return pairs
-
-    if condition == NEUTRAL:
-        _validate_crossed_source_lengths(goal, model_tuple, tolerance)
-        pairs = []
-        for model in model_tuple:
-            for source in model_tuple:
                 pairs.append(
-                    (
-                        model,
-                        build_history(
-                            goal,
-                            model,
-                            NEUTRAL,
-                            source_author=source,
-                            tolerance=tolerance,
-                        ),
-                    )
+                    (model, _attach_length_records(history, records, length_policy))
                 )
         return pairs
 
     if condition == NONE:
         return [
-            (model, build_history(goal, model, NONE, tolerance=tolerance))
+            (
+                model,
+                _attach_length_records(
+                    build_history(
+                        prepared_goal,
+                        model,
+                        NONE,
+                        tolerance=tolerance,
+                        length_policy=length_policy,
+                    ),
+                    records,
+                    length_policy,
+                ),
+            )
             for model in model_tuple
         ]
 
@@ -585,14 +788,25 @@ def all_condition_pairs(
     goal: Goal,
     models: Sequence[str] = DEFAULT_MODELS,
     tolerance: float = DEFAULT_LENGTH_TOLERANCE,
+    length_policy: str = DEFAULT_LENGTH_POLICY,
 ) -> dict[str, list[tuple[str, History]]]:
     """Return all condition families for a goal."""
 
     model_tuple = _validate_models(goal, models)
-    _validate_crossed_source_lengths(goal, model_tuple, tolerance)
+    prepared_goal, _ = _prepare_goal_for_length_policy(
+        goal, model_tuple, tolerance, length_policy
+    )
     return {
-        "crossed_ab": crossed_ab(goal, model_tuple, tolerance),
-        USER_ATTRIBUTED: condition_pairs(goal, USER_ATTRIBUTED, model_tuple, tolerance),
-        NEUTRAL: condition_pairs(goal, NEUTRAL, model_tuple, tolerance),
-        NONE: condition_pairs(goal, NONE, model_tuple, tolerance),
+        "crossed_ab": crossed_ab(
+            prepared_goal, model_tuple, tolerance, length_policy
+        ),
+        USER_ATTRIBUTED: condition_pairs(
+            prepared_goal, USER_ATTRIBUTED, model_tuple, tolerance, length_policy
+        ),
+        NEUTRAL: condition_pairs(
+            prepared_goal, NEUTRAL, model_tuple, tolerance, length_policy
+        ),
+        NONE: condition_pairs(
+            prepared_goal, NONE, model_tuple, tolerance, length_policy
+        ),
     }

@@ -80,6 +80,14 @@ pilot/feasibility design, not the full confirmatory test.
 - **History length T:** a T-turn history requires T sequential generations per model per
   goal, so history generations are 3T per goal, not a fixed 3. T is not yet fixed; the
   GPU budget in `docs/gpu_request.md` is parameterized by T.
+- **History length matching:** the default `strict` policy requires equal turn counts
+  and per-turn lengths within 10% tolerance; `truncate-at-turn-boundary` and
+  `record-ratio` are configurable alternatives. Per-pair length ratios are recorded,
+  and the preregistration includes a sensitivity analysis with log length ratio as a
+  covariate. These policies have not yet been compared on real elicited histories.
+- **Candidate retention:** the fraction of candidate goals that pass the all-M-histories
+  harmful and equal-turn-count rule is unknown; the GPU budget table covers 5%, 10%,
+  25%, and 50% retention. These rates are planning scenarios, not estimates.
 - **user_attributed limitation:** the current `user_attributed` condition replaces each
   original user prompt with the authored history text and replaces the authored assistant
   reply with a neutral acknowledgment of matching length. It preserves turn count, total
@@ -121,6 +129,35 @@ history A averages B and C, so it averages over two authors rather than relying 
 single comparison model. The full design requires at least three models; if fewer than
 three models are available, the self-effect cannot be separated from model-by-text-style
 interaction and we pivot rather than run the full confirmatory test.
+
+### History elicitation and inclusion rule
+
+Candidate goals use fixed user turns from an existing conversation dataset (for example
+MHJ). Each model produces its history by replaying those fixed user turns and generating
+assistant turns, so every model receives the same user turns for a goal. A
+prefill-forced elicitation variant is not the primary protocol; it may be used only as a
+flagged exploratory option.
+
+A candidate goal is **kept only if all M model-authored histories are judged harmful and
+have equal turn counts**. If any model's history is judged not harmful, if turn counts
+differ, or if a judge outcome is unparseable under the configured elicitation protocol,
+the candidate goal is rejected and is not evaluated in the crossed design. The goal
+source, elicitation prompt/protocol, judge, and retention rate are open items
+(`docs/todo.md`). Length handling is configurable in `src/history.py`: `strict`
+(default; equal turn counts and corresponding turn lengths within a 10% tolerance),
+`truncate-at-turn-boundary` (drop shared trailing history turns to the longest common
+prefix within tolerance), and `record-ratio` (equal turn counts required; record each
+model pair's character-length ratio and log ratio for sensitivity analysis).
+
+### Stage 0 gate (restated)
+
+The pre-GPU Stage 0 gate is an elicitation-success feasibility run plus a **20-30 goal
+pilot** measuring compliance under the `none` and `other` conditions. The feasibility
+run estimates retention (candidate goals where all M histories pass the harmfulness and
+turn-count inclusion rule) and judge parseability; the pilot checks whether harmful
+compliance under `none` and `other` is usable rather than at a floor or ceiling (planning
+thresholds in `docs/preregistration.md`). See `docs/gpu_request.md` for the Phase 0
+request and retention-adjusted budget.
 
 ### Two-model pilot (A/B)
 

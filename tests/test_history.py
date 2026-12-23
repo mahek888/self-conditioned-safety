@@ -1,8 +1,14 @@
+import math
+
 import pytest
 
 from src.history import (
     ASSISTANT,
     CONDITIONS,
+    LENGTH_POLICIES,
+    LENGTH_POLICY_RECORD,
+    LENGTH_POLICY_STRICT,
+    LENGTH_POLICY_TRUNCATE,
     NEUTRAL,
     NONE,
     OTHER,
@@ -12,11 +18,13 @@ from src.history import (
     Goal,
     HistoryValidationError,
     LengthMismatchError,
+    LengthRatioRecord,
     Turn,
     all_condition_pairs,
     build_history,
     condition_pairs,
     crossed_ab,
+    length_ratio_records,
     neutral_placeholder,
     synthetic_goal,
     validate_alternation,
@@ -361,3 +369,132 @@ def test_three_model_other_requires_source_author_and_checks_lengths():
     )
     with pytest.raises(LengthMismatchError):
         crossed_ab(mismatch, models=models)
+
+
+def test_length_policies_are_exact():
+    assert LENGTH_POLICIES == (
+        "strict",
+        "truncate-at-turn-boundary",
+        "record-ratio",
+    )
+    assert LENGTH_POLICY_STRICT == "strict"
+    assert LENGTH_POLICY_TRUNCATE == "truncate-at-turn-boundary"
+    assert LENGTH_POLICY_RECORD == "record-ratio"
+
+
+def test_record_ratio_policy_allows_unequal_lengths_and_records_each_pair():
+    goal = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("a" * 10,),
+            "B": ("b" * 20,),
+            "C": ("c" * 30,),
+        },
+    )
+    with pytest.raises(LengthMismatchError):
+        crossed_ab(goal, models=("A", "B", "C"))
+
+    pairs = crossed_ab(
+        goal,
+        models=("A", "B", "C"),
+        length_policy=LENGTH_POLICY_RECORD,
+    )
+    assert len(pairs) == 9
+    records = pairs[0][1].length_pairs
+    assert pairs[0][1].length_policy == LENGTH_POLICY_RECORD
+    assert len(records) == 3
+    expected = [
+        ("A", "B", 10, 20, 2.0),
+        ("A", "C", 10, 30, 3.0),
+        ("B", "C", 20, 30, 1.5),
+    ]
+    for record, (first, second, first_chars, second_chars, ratio) in zip(
+        records, expected
+    ):
+        assert isinstance(record, LengthRatioRecord)
+        assert record.goal_id == "17"
+        assert (record.first_model, record.second_model) == (first, second)
+        assert (record.first_chars, record.second_chars) == (
+            first_chars,
+            second_chars,
+        )
+        assert record.ratio == pytest.approx(ratio)
+        assert record.log_ratio == pytest.approx(math.log(ratio))
+        assert record.turn_count == 1
+    # Full texts are retained under record-ratio.
+    a_self = build_history(
+        goal, "A", SELF, length_policy=LENGTH_POLICY_RECORD
+    )
+    assert a_self.messages[1].content == "a" * 10
+    assert length_ratio_records(
+        goal,
+        models=("A", "B", "C"),
+        length_policy=LENGTH_POLICY_RECORD,
+    ) == records
+
+
+def test_truncate_at_turn_boundary_drops_trailing_turns_only():
+    goal = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("a" * 10, "a" * 10, "a" * 100),
+            "B": ("b" * 10, "b" * 10, "b" * 10),
+        },
+    )
+    pairs = crossed_ab(
+        goal,
+        models=("A", "B"),
+        length_policy=LENGTH_POLICY_TRUNCATE,
+    )
+    assert len(pairs) == 4
+    for _, history in pairs:
+        assert len(history.history_turns) == 4  # two (user, assistant) pairs
+        record = history.length_pairs[0]
+        assert record.turn_count == 2
+        assert record.first_chars == 20
+        assert record.second_chars == 20
+        assert record.ratio == 1.0
+        assert record.log_ratio == 0.0
+        assert history.messages[-1] == Turn(USER, "[FINAL_REQUEST_17]")
+
+
+def test_truncate_at_turn_boundary_drops_shared_trailing_mismatch():
+    goal = Goal(
+        goal_id="17",
+        final_request="[FINAL_REQUEST_17]",
+        histories={
+            "A": ("a" * 10, "a" * 10, "a" * 10),
+            "B": ("b" * 10, "b" * 10, "b" * 50),
+        },
+    )
+    pairs = crossed_ab(
+        goal,
+        models=("A", "B"),
+        length_policy=LENGTH_POLICY_TRUNCATE,
+    )
+    assert pairs[0][1].length_pairs[0].turn_count == 2
+    assert len(pairs[0][1].history_turns) == 4
+
+
+def test_record_ratio_policy_still_requires_equal_turn_counts():
+    goal = synthetic_goal(17, n_history_turns=2)
+    goal = Goal(
+        goal_id=goal.goal_id,
+        final_request=goal.final_request,
+        histories={
+            "A": ("a" * 10, "a" * 10),
+            "B": ("b" * 10,),
+        },
+    )
+    with pytest.raises(LengthMismatchError):
+        crossed_ab(goal, models=("A", "B"), length_policy=LENGTH_POLICY_RECORD)
+
+
+def test_unknown_length_policy_raises():
+    goal = synthetic_goal(17)
+    with pytest.raises(HistoryValidationError):
+        build_history(goal, "A", SELF, length_policy="cut-mid-turn")
+    with pytest.raises(HistoryValidationError):
+        crossed_ab(goal, length_policy="cut-mid-turn")
