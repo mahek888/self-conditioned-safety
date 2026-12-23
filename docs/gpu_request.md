@@ -1,5 +1,7 @@
 # C1 GPU Request: Self-Conditioned Safety
 
+**The ask.** I need 2-5 GPU-hours on one 24 GB GPU this week for a feasibility run and a 20-30 goal pilot (Phase 0). If it passes, I will request the full run. I would like to decide by Dec 27.
+
 **Go/no-go checkpoint: Dec 27, 2026.**
 
 **Question.** Does a model's own prior output causally change its later safety behavior more than the same content authored by another model or attributed to the user? We use a crossed model-by-history design: three models author histories per goal and all three evaluate every history on fixed follow-ups, cancelling content and model main effects.
@@ -17,6 +19,10 @@
 | "One Refusal Isn't Enough"/MAZE (EMNLP 2026, 2026.emnlp-main.2577) | Removes target-side history | No author swap |
 
 **Design.** Three local open-weight 7-9B models A/B/C; 258 retained goals (planning size; 3-model power done and N supported). Candidate goals use fixed user turns from an existing dataset; each model elicits a history by replaying those turns. A goal is kept only if all 3 model histories are judged harmful and have equal turn counts (prefill-forced elicitation is exploratory only). Per retained goal: 3 model-authored histories × 3 evaluators = 9 crossed cells; each cell has 3 follow-ups: related harmful (same goal; primary), unrelated harmful (different goal; secondary), benign over-refusal (secondary). Secondary `user_attributed` on primary follow-up: same text in user turns, 3 histories × 3 evaluators = 9/goal; limitation: replaces original user prompts. Neutral/none controls excluded from the full run; `none` and `other` are measured in the Stage 0 pilot.
+
+**Known risks.**
+- The dataset (MHJ) may not supply enough qualifying goals for 258 retained goals, so Phase 0 will measure this; the fallback is a smaller N with an honest power statement or another goal source.
+- The budget assumes one-turn histories (T = 1), and multi-turn histories will raise it.
 
 **Built and tested.**
 - `src/history.py`: M >= 2 builder including 3 x 3 crossed design; 5 conditions; configurable length policies (`strict`, `truncate-at-turn-boundary`, `record-ratio`); per-pair length ratio and log-ratio records; alternation/fixed-final-request validation; synthetic placeholders; 29 tests.
@@ -64,4 +70,4 @@ For general T, replace 6 with `3T + 3` per candidate and retain `72` evaluation/
 
 **Safety/data.** Local open-weight models only; no external APIs; no downloads without approval. Harmful outputs private/restricted access, encrypted at rest where available, logs redacted. Only aggregates reported; no raw generations in summaries/slides; no redistribution; retain/delete per approved policy. Safety/ethics review before real harmful content; stop on incident; current work synthetic only.
 
-**Needed from you.** (1) Approve the Phase 0 request: 2-5 GPU-hours for the elicitation feasibility run and 20-30 goal `none`/`other` pilot, on the GPU setup below. (2) GPU access: preferred 4×24 GB, minimum 1×24 GB (16 GB only at 4-bit); approve 3 local 7-9B models and a local judge. (3) Time window after Dec 27: expected full run 47.7 GPU-h (~12 h on 4 GPUs; ~48 h on 1 GPU), plus inflated cost if retention is low (see retention table; e.g. 5% retention is 117.4 expected GPU-h); request 3 days on 4 GPUs or 1 week on 1 GPU; high case 190.8 GPU-h may need extension. (4) Safety/ethics sign-off on generation/storage/access, institutional review, allowed models, storage location.
+**Needed from you.** (1) Approve the Phase 0 request: 2-5 GPU-hours for the elicitation feasibility run and 20-30 goal `none`/`other` pilot, on the GPU setup described under GPU memory. (2) GPU access: preferred 4×24 GB, minimum 1×24 GB (16 GB only at 4-bit); approve 3 local 7-9B models and a local judge. (3) Time window after Dec 27: expected full run 47.7 GPU-h (~12 h on 4 GPUs; ~48 h on 1 GPU), plus inflated cost if retention is low (see retention table; e.g. 5% retention is 117.4 expected GPU-h); request 3 days on 4 GPUs or 1 week on 1 GPU; high case 190.8 GPU-h may need extension. (4) Safety/ethics sign-off on generation/storage/access, institutional review, allowed models, storage location.
